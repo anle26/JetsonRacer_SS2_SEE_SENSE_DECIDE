@@ -29,7 +29,8 @@ class SmartCityUI(object):
     """Widget ipywidgets mong gan truc tiep vao SmartCityEngine."""
 
     def __init__(self, driver_kind='nvidia', source_kind='csi', video_path=None,
-                 overrides=('configs/smart_city_see.yaml',), record=False, preview_hz=8.0):
+                 overrides=('configs/smart_city_see.yaml',), record=False,
+                 preview_hz=4.0, run_preview_hz=1.5):
         import ipywidgets as widgets
         from IPython.display import display
 
@@ -42,7 +43,8 @@ class SmartCityUI(object):
             driver_kind=driver_kind,
             record=record,
         )
-        self.preview_period = 1.0 / max(1.0, float(preview_hz))
+        self.preview_period = 1.0 / max(0.5, float(preview_hz))
+        self.run_preview_period = 1.0 / max(0.5, float(run_preview_hz))
         self._running = False
         self._thread = None
         self._build_widgets()
@@ -104,19 +106,43 @@ class SmartCityUI(object):
             self._thread = threading.Thread(target=self._loop)
             self._thread.daemon = True
             self._thread.start()
-            self.status_html.value = '<b>Camera DA MO</b> — Kiem tra mat duong xanh + khung bien bao roi bam 2. CHAY SMART CITY.'
+            self.status_html.value = (
+                '<div style="padding:6px 10px;border-radius:6px;background:#fef3c7;color:#92400e;font-weight:600;">'
+                'CAMERA DA MO (DANG DUNG) | Driver: %s | Lane: %s | SEE: %s — Bam [2. CHAY SMART CITY] de chay.'
+                '</div>' % (self.engine.driver_kind, self.engine.lane_model.backend, self.engine.see_model.backend)
+            )
         except Exception as exc:
             self.status_html.value = '<b style="color:red;">Loi mo camera:</b> %s' % exc
 
     def _on_run(self, _btn):
         self.engine.arm()
+        self.btn_run.disabled = True
+        self.btn_stop.disabled = False
+        self.status_html.value = (
+            '<div style="padding:6px 10px;border-radius:6px;background:#dcfce7;color:#166534;font-weight:700;">'
+            'DANG CHAY TU HANH (driver=%s) — Bam [DUNG] hoac [DUNG KHAN CAP] de cat ga ngay!'
+            '</div>' % self.engine.driver_kind
+        )
 
     def _on_stop(self, _btn):
         self.engine.disarm()
+        self.btn_run.disabled = False
+        self.btn_stop.disabled = True
+        self.status_html.value = (
+            '<div style="padding:6px 10px;border-radius:6px;background:#fef3c7;color:#92400e;font-weight:600;">'
+            'DA DUNG AN TOAN (GA = 0). Bam [2. CHAY SMART CITY] de chay tiep.'
+            '</div>'
+        )
 
     def _on_estop(self, _btn):
         self.engine.emergency_stop()
-        self.status_html.value = '<b style="color:red;">DA DUNG KHAN CAP (GA = 0)</b>'
+        self.btn_run.disabled = False
+        self.btn_stop.disabled = True
+        self.status_html.value = (
+            '<div style="padding:6px 10px;border-radius:6px;background:#fee2e2;color:#991b1b;font-weight:700;">'
+            'DA DUNG KHAN CAP (GA = 0)!'
+            '</div>'
+        )
 
     def _on_snap(self, _btn):
         p = self.engine.save_snapshot()
@@ -142,13 +168,23 @@ class SmartCityUI(object):
                 time.sleep(0.01)
                 continue
             now = time.time()
-            if now - last_ui >= self.preview_period:
+            ui_period = self.run_preview_period if self.engine.armed else self.preview_period
+            if now - last_ui >= ui_period:
                 last_ui = now
                 vis = self.engine.render_preview_bgr()
                 if vis is not None:
-                    ok, buf = cv2.imencode('.jpg', vis, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+                    ok, buf = cv2.imencode('.jpg', vis, [int(cv2.IMWRITE_JPEG_QUALITY), 68])
                     if ok:
                         self.img_widget.value = buf.tobytes()
+                if self.engine.armed:
+                    self.status_html.value = (
+                        '<div style="padding:6px 10px;border-radius:6px;background:#dcfce7;color:#166534;font-weight:700;">'
+                        'DANG CHAY (%s) | FPS=%.1f | mode=%s | lai=%+.2f ga=%.2f | Lane=%.0fms SEE=%.0fms'
+                        '</div>' % (
+                            self.engine.driver_kind, info['main_fps'], info['ctrl']['mode'],
+                            info['steer'], info['throttle'], info['lane_ms'], info['see_ms'],
+                        )
+                    )
                 evs = self.engine.ctrl.event_log[-6:]
                 lines = ['[t=%5.1fs] %s' % (e['t'], e['msg']) for e in reversed(evs)]
                 self.log_box.value = '<pre style="font-size:11px;max-height:110px;overflow:auto;">%s</pre>' % (

@@ -219,6 +219,7 @@ class SmartCityEngine(object):
         self.armed = False
         self.soft_start_s = 1.0
         self._arm_t = 0.0
+        self._last_idle_stop_t = 0.0
         self._start_t = time.time()
         self._last_step_t = None
         self._step_idx = 0
@@ -371,7 +372,8 @@ class SmartCityEngine(object):
             out_steer = float(ctrl_out['steer'])
             out_thr = float(ctrl_out['throttle']) * ramp
             self.driver.set(out_steer, out_thr)
-        else:
+        elif now - self._last_idle_stop_t >= 0.25:
+            self._last_idle_stop_t = now
             self.driver.stop()
 
         ls = lidar_state if lidar_state is not None else LidarState(active=False)
@@ -416,13 +418,22 @@ class SmartCityEngine(object):
         pw, ph = self.proc_w, self.proc_h
         roi_y0 = self.ctrl.roi_y0
 
-        base = self._last_clean_bgr if self._last_clean_bgr is not None else self._last_raw_bgr
+        # Panel trai: Anh camera + lop xanh Model 1 (can khop hinh hoc fisheye) + khung Model 2
+        use_clean = self._last_clean_bgr is not None
+        base = self._last_clean_bgr if use_clean else self._last_raw_bgr
         panel1 = base.copy()
         if self._last_road_logits is not None:
             r_mask = (self._last_road_logits > 0.0).astype(np.uint8) * 255
             r_up = cv2.resize(r_mask, (pw, ph - roi_y0), interpolation=cv2.INTER_NEAREST)
+            full_mask = np.zeros((ph, pw), dtype=np.uint8)
+            full_mask[roi_y0:, :] = r_up
+            if use_clean and self.see_pre is not None and self.see_pre._map1 is not None:
+                full_mask = cv2.remap(
+                    full_mask, self.see_pre._map1, self.see_pre._map2,
+                    cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT,
+                )
             ov = panel1.copy()
-            ov[roi_y0:][r_up > 0] = (38, 175, 42)
+            ov[full_mask > 0] = (38, 175, 42)
             panel1 = cv2.addWeighted(ov, 0.42, panel1, 0.58, 0)
         cv2.line(panel1, (0, roi_y0), (pw, roi_y0), (0, 220, 255), 1)
         for d in self._last_see_dets:

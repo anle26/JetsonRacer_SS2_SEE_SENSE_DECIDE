@@ -79,15 +79,20 @@ class LaneRoadModel(object):
         self.backend = 'cv2.dnn'
 
     def infer(self, bgr):
-        """bgr (320x240) -> road_logits float32 (64, 128)."""
+        """bgr (320x240) -> road_logits float32 (64, 128).
+
+        LUU Y QUAN TRONG: `lane_road_only_fast.onnx` da tich hop san lop chia /255
+        va huan luyen tren he mau BGR 0..255 (khop tuyet doi voi Speed Track `lane_cnn.py`).
+        KHONG doi RGB va KHONG chia 255 o day!
+        """
         if bgr is None:
             return None
         h = bgr.shape[0]
         y0 = int(round(h * self.roi_top))
         roi = bgr[y0:, :]
-        rs = cv2.resize(roi, (IN_W, IN_H), interpolation=cv2.INTER_LINEAR)
-        rgb = cv2.cvtColor(rs, cv2.COLOR_BGR2RGB).astype(np.float32) * (1.0 / 255.0)
-        blob = np.ascontiguousarray(np.transpose(rgb, (2, 0, 1))[None, ...])
+        blob = np.ascontiguousarray(
+            cv2.dnn.blobFromImage(roi, 1.0, (IN_W, IN_H), (0.0, 0.0, 0.0), swapRB=False, crop=False)
+        )
 
         t0 = time.time()
         if self._trt is not None:
