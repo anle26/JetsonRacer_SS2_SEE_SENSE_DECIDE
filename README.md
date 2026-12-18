@@ -15,7 +15,7 @@ Repository gọn sạch **chỉ dành riêng cho Vòng Chung kết Smart City** 
 ## 2. Cấu trúc thư mục
 
 ```text
-JetsonRacer_SS2_SEE_SENSE_DECIDE/
+Cheemsity_JetsonRacer_SS2_SC/
 ├── smart_city.ipynb            # Notebook chạy trực tiếp trên JupyterLab của Jetson Nano
 ├── configs/
 │   ├── hardware.yaml           # Cấu hình CSI camera IMX219 & Waveshare PCA9685 0x40
@@ -39,10 +39,10 @@ JetsonRacer_SS2_SEE_SENSE_DECIDE/
 
 ## 3. Quy trình kéo code & test trên sa bàn (Jetson Nano)
 
-### Bước 1 — Clone / Pull về Jetson Nano
+### Bước 1 — Clone / Pull về Jetson Nano vào thư mục `~/Cheemsity_JetsonRacer_SS2_SC`
 ```bash
-git clone https://github.com/anle26/JetsonRacer_SS2_SEE_SENSE_DECIDE.git ~/JetsonRacer_SS2_SEE_SENSE_DECIDE
-cd ~/JetsonRacer_SS2_SEE_SENSE_DECIDE
+git clone https://github.com/anle26/JetsonRacer_SS2_SEE_SENSE_DECIDE.git ~/Cheemsity_JetsonRacer_SS2_SC
+cd ~/Cheemsity_JetsonRacer_SS2_SC
 ```
 
 ### Bước 2 — Build TensorRT FP16 engine (chỉ mất ~2 phút ở lần đầu trên mỗi xe)
