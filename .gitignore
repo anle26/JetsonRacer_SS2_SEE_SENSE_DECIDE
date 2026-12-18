@@ -28,10 +28,10 @@ models/*
 *.engine
 *.plan
 
-# NGOAI LE: giu lai cac file ONNX nhe (opset=11, ir=6) + engine Lane co san
-# de Jetson Nano chi can `git pull` la co du model chay ngay!
+# NGOAI LE: chi giu file ONNX nhe (opset=11, ir=6) trong Git.
+# KHONG track file .engine (phu thuoc tung xe) de `git reset --hard` KHONG bao gio
+# ghi de / bat build lai engine da build san tren Jetson Nano!
 !models/lane_road_only_fast.onnx
-!models/lane_road_only_fast.engine
 !models/yolov5nu_see_416.onnx
 !models/yolov8n_see_416.onnx
 
