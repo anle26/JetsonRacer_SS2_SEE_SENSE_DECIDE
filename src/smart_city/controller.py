@@ -88,6 +88,7 @@ class SmartCityController(object):
             'left_turn_delay_s': 0.85,
             'right_turn_delay_s': 1.00,
             'post_turn_align_s': 1.15,
+            'bev_auto_turn_depth': 130.0,  # BEV tu doan cua khi phia truoc cut & khong co bien (0 = tat)
             'stop_hold_s': 3.2,
             'stop_cooldown_s': 6.0,
             'speed_limit_duration_s': 8.0,
@@ -117,10 +118,16 @@ class SmartCityController(object):
         self.latched_seen_t = 0.0
         self.turn_dir = 0
         self.last_turn_dir = 0
+        self.last_turn_source = ''
         self.turn_elapsed_s = 0.0
         self.turn_cooldown_s = 0.0
         self.post_turn_align_rem_s = 0.0
         self.dead_end_t = 0.0
+        self._bev_mem_l = 0.0
+        self._bev_mem_r = 0.0
+        self._auto_corner_dir = 0
+        self._auto_corner_t = 0.0
+        self._auto_corner_kind = ''
         self.delay_dir = 0
         self.delay_sign = None
         self.delay_sign_visible = False
@@ -291,7 +298,13 @@ class SmartCityController(object):
 
         self.fsm_state = 'TURN_LEFT' if turn_dir < 0 else 'TURN_RIGHT'
         self.turn_dir = int(turn_dir)
+        self.last_turn_source = str(sign_name or '')
         self.turn_elapsed_s = 0.0
+        self._bev_mem_l = 0.0
+        self._bev_mem_r = 0.0
+        self._auto_corner_dir = 0
+        self._auto_corner_t = 0.0
+        self._auto_corner_kind = ''
         self.signs_obeyed.append({'t': round(float(sim_t), 2), 'sign': sign_name, 'action': self.fsm_state})
         self._log(sim_t, reason or ('Thuc thi %s theo %s' % (self.fsm_state, sign_name)))
         self.latched_sign = None
@@ -536,6 +549,76 @@ class SmartCityController(object):
                     self._start_turn(d, ls, sim_t, openings, lidar_state,
                                      reason='NO_ENTRY -> tranh duong cam')
 
+    def _check_bev_auto_corner(self, openings, dt, sim_t, lidar_state):
+        """Du doan huong cua tu mat duong BEV (Model 1) khi KHONG nhin thay bien bao.
+
+        - Uu tien tuyet doi cho bien bao YOLO: chi kich hoat khi `LANE_FOLLOW`, `latched_sign is None`,
+          va da het pha can thang / cooldown sau cua.
+        - Goc cua chu L (phia truoc cut, chi 1 ben mo): chac chan 100% re sang ben mo.
+        - Nga 3 chu T khong thay bien (phia truoc cut sat hon, ca 2 ben mo): uu tien nhanh mo RONG hon tren BEV!
+        """
+        decay = max(0.0, 1.0 - dt * 1.1)
+        self._bev_mem_l = max(float(openings['left']), self._bev_mem_l * decay)
+        self._bev_mem_r = max(float(openings['right']), self._bev_mem_r * decay)
+
+        auto_depth = float(self.params.get('bev_auto_turn_depth', 130.0))
+        if (auto_depth <= 10.0
+                or self.fsm_state != 'LANE_FOLLOW'
+                or self.latched_sign is not None
+                or self.post_turn_align_rem_s > 0.0
+                or self.turn_cooldown_s > 0.0):
+            self._auto_corner_dir = 0
+            self._auto_corner_t = 0.0
+            self._auto_corner_kind = ''
+            return
+
+        fwd_d = float(openings['fwd_depth'])
+        fwd_o = float(openings['fwd'])
+        eff_l = max(float(openings['left']), self._bev_mem_l)
+        eff_r = max(float(openings['right']), self._bev_mem_r)
+
+        cand_dir = 0
+        cand_kind = ''
+        need_t = 0.18
+
+        # 1) Goc cua vuong chu L (phia truoc cut, chi 1 nhanh mo ro) -> chac chan re sang nhanh do
+        if fwd_d > 0.0 and fwd_d <= auto_depth and fwd_o < 0.28:
+            if eff_r >= 0.25 and eff_r > eff_l + 0.14:
+                cand_dir = +1
+                cand_kind = 'L_CORNER'
+                need_t = 0.18
+            elif eff_l >= 0.25 and eff_l > eff_r + 0.14:
+                cand_dir = -1
+                cand_kind = 'L_CORNER'
+                need_t = 0.18
+
+        # 2) Nga 3 chu T bi khuat bien (phia truoc cut sat hon, ca 2 nhanh mo) -> uu tien nhanh RONG hon
+        t_depth = auto_depth * 0.85
+        if cand_dir == 0 and fwd_d > 0.0 and fwd_d <= t_depth and fwd_o < 0.20:
+            if max(eff_l, eff_r) >= 0.25:
+                cand_dir = -1 if eff_l >= eff_r else +1
+                cand_kind = 'T_WIDER'
+                need_t = 0.22
+
+        if cand_dir != 0:
+            if cand_dir == self._auto_corner_dir:
+                self._auto_corner_t += dt
+            else:
+                self._auto_corner_dir = cand_dir
+                self._auto_corner_t = dt
+            self._auto_corner_kind = cand_kind
+            if self._auto_corner_t >= need_t:
+                side_txt = 'TRAI' if cand_dir < 0 else 'PHAI'
+                tag = 'goc L' if cand_kind == 'L_CORNER' else 'nga 3 T - nhanh rong hon'
+                reason = 'BEV TU CUA %s (%s: L=%.2f F=%.2f R=%.2f d=%.0f)' % (
+                    side_txt, tag, eff_l, fwd_o, eff_r, fwd_d,
+                )
+                self._start_turn(cand_dir, 'bev_auto_corner', sim_t, openings, lidar_state, reason=reason)
+        else:
+            self._auto_corner_dir = 0
+            self._auto_corner_t = 0.0
+            self._auto_corner_kind = ''
+
     def step(self, road_logits, yolo_dets, dt, sim_t, ran_yolo=True,
              lidar_state=None, dark_zone=False):
         dt = max(1e-3, min(0.2, float(dt)))
@@ -552,6 +635,8 @@ class SmartCityController(object):
         self.debug_open = openings
 
         self._update_sign_fsm(yolo_dets, openings, dt, sim_t, ran_yolo, lidar_state)
+        if ego_road is not None:
+            self._check_bev_auto_corner(openings, dt, sim_t, lidar_state)
 
         v_straight = float(self.params['v_straight'])
         v_corner = float(self.params['v_corner'])
@@ -764,9 +849,14 @@ class SmartCityController(object):
         self._prev_steer = steer
 
         approaching_action = self.latched_sign in ('sign_turn_left', 'sign_turn_right', 'sign_no_entry', 'sign_stop')
+        approaching_corner = (
+            (openings['fwd_depth'] > 0.0 and openings['fwd_depth'] < 165.0)
+            or openings['left'] > 0.30
+            or openings['right'] > 0.30
+        )
         corner_intensity = max(abs(curv_proxy), abs(u_norm), 0.45 if approaching_action else 0.0)
         target_v = v_straight - (v_straight - v_corner) * min(1.0, corner_intensity * 1.25)
-        if self.post_turn_align_rem_s > 0.0:
+        if self.post_turn_align_rem_s > 0.0 or approaching_corner:
             target_v = min(target_v, v_corner)
         target_v = max(v_corner, min(v_straight, target_v))
         rate = 1.4 if target_v > self._throttle else 3.0

@@ -183,6 +183,32 @@ def test_fsm_see_sense_decide():
     for k in range(7):
         o = ctrl.step(road_str, [], 0.1, 7.0 + k * 0.1, ran_yolo=True)
     assert o['mode'] == 'LANE_FOLLOW' and ctrl.post_turn_align_rem_s > 0.0
+
+    # 8. BEV Auto-Corner: Goc chu L (phia truoc cut, CHI ben PHAI mo, KHONG co bien bao) -> tu dong TURN_RIGHT!
+    ctrl.reset()
+    road_l_right = np.full((64, 128), -4.0, dtype=np.float32)
+    road_l_right[20:, 40:88] = 4.0
+    road_l_right[20:46, 70:128] = 4.0
+    for k in range(3):
+        o = ctrl.step(road_l_right, [], 0.1, 8.0 + k * 0.1, ran_yolo=True)
+    assert o['mode'] == 'TURN_RIGHT' and o['steer'] > 0.5 and ctrl.last_turn_source == 'bev_auto_corner'
+
+    # 9. BEV Auto-Corner: Nga 3 chu T bi khuat bien (ca 2 ben mo, ben TRAI rong hon) -> uu tien nhanh RONG hon (TURN_LEFT)!
+    ctrl.reset()
+    road_t_wide_l = np.full((64, 128), -4.0, dtype=np.float32)
+    road_t_wide_l[22:, 40:88] = 4.0
+    road_t_wide_l[18:48, 0:60] = 4.0   # Nhanh trai rong hon
+    road_t_wide_l[24:40, 74:128] = 4.0 # Nhanh phai hep hon
+    for k in range(4):
+        o = ctrl.step(road_t_wide_l, [], 0.1, 9.0 + k * 0.1, ran_yolo=True)
+    assert o['mode'] == 'TURN_LEFT' and o['steer'] < -0.5 and ctrl.last_turn_source == 'bev_auto_corner'
+
+    # 10. Nga 4 co duong di thang mo (fwd_open=True, KHONG co bien bao) -> PHAI di thang, KHONG tu cua nham!
+    ctrl.reset()
+    road_4way = _make_road_logits(True, True, True)
+    for k in range(5):
+        o = ctrl.step(road_4way, [], 0.1, 10.0 + k * 0.1, ran_yolo=True)
+    assert o['mode'] == 'LANE_FOLLOW', '4-way with open forward must NOT auto-turn: %s' % o['mode']
     print('[OK] test_fsm_see_sense_decide')
 
 

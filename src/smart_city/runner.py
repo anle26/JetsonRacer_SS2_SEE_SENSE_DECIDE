@@ -516,7 +516,10 @@ class SmartCityEngine(object):
             mode_txt = '%s (%.1f/%.1fs)' % (mode_txt, self.ctrl.turn_elapsed_s, float(self.ctrl.params['turn_duration_s']))
         cv2.putText(panel2, 'FSM: %s' % mode_txt, (8, 22),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.48, (80, 240, 255), 1, cv2.LINE_AA)
-        cv2.putText(panel2, 'LATCH: %s' % (c['latched_sign'] or 'NONE'), (8, 42),
+        latch_txt = c['latched_sign'] or (
+            'BEV_AUTO' if (c['mode'] in ('TURN_LEFT', 'TURN_RIGHT') and self.ctrl.last_turn_source == 'bev_auto_corner') else 'NONE'
+        )
+        cv2.putText(panel2, 'LATCH: %s' % latch_txt, (8, 42),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.44, (120, 255, 160), 1, cv2.LINE_AA)
         cv2.putText(panel2, 'OPEN L=%.2f F=%.2f R=%.2f d=%.0f' % (
             op['left'], op['fwd'], op['right'], op.get('fwd_depth', 0.0)),
