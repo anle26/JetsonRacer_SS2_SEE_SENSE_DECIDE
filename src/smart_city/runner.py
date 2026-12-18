@@ -380,10 +380,12 @@ class SmartCityEngine(object):
         self._last_ctrl = ctrl_out
 
         cur_mode = ctrl_out['mode']
+        prev_mode = self._prev_ctrl_mode
         exiting_turn = (
-            self._prev_ctrl_mode in ('TURN_LEFT', 'TURN_RIGHT')
+            prev_mode in ('TURN_LEFT', 'TURN_RIGHT')
             and cur_mode not in ('TURN_LEFT', 'TURN_RIGHT')
         )
+        swing_to_turn = (prev_mode == 'SWING_OUT_RIGHT' and cur_mode == 'TURN_RIGHT')
         self._prev_ctrl_mode = cur_mode
 
         out_steer, out_thr = 0.0, 0.0
@@ -394,8 +396,10 @@ class SmartCityEngine(object):
             if exiting_turn:
                 # Vua ket thuc cu re -> tra banh lai ngay ve gan 0 de tranh over-steer lech khoi lan!
                 self._sent_steer = max(-0.25, min(0.25, tgt_steer))
-            # Slew-rate du nhanh de be lai cua 90 do & can thang sau cua nhanh hon
-            if self.ctrl.post_turn_align_rem_s > 0.0:
+            # Slew-rate du nhanh de be lai cua 90 do, chuyen tu mo cua -> be phai & can thang sau cua
+            if swing_to_turn or cur_mode == 'TURN_RIGHT':
+                max_ds = max(0.26, 8.5 * dt)
+            elif self.ctrl.post_turn_align_rem_s > 0.0:
                 max_ds = max(0.22, 8.0 * dt)
             else:
                 max_ds = max(0.12, 5.0 * dt)
@@ -512,6 +516,8 @@ class SmartCityEngine(object):
         mode_txt = c['mode']
         if mode_txt in ('DELAY_TURN_LEFT', 'DELAY_TURN_RIGHT'):
             mode_txt = '%s (%.1f/%.1fs)' % (mode_txt.replace('DELAY_TURN_', 'DI_THANG_'), self.ctrl.delay_elapsed_s, self.ctrl.delay_target_s)
+        elif mode_txt == 'SWING_OUT_RIGHT':
+            mode_txt = 'MO_CUA_PHAI (%.2f/%.2fs)' % (self.ctrl.swing_elapsed_s, self.ctrl.swing_target_s)
         elif mode_txt in ('TURN_LEFT', 'TURN_RIGHT'):
             mode_txt = '%s (%.1f/%.1fs)' % (mode_txt, self.ctrl.turn_elapsed_s, float(self.ctrl.params['turn_duration_s']))
         cv2.putText(panel2, 'FSM: %s' % mode_txt, (8, 22),

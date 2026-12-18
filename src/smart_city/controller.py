@@ -87,6 +87,8 @@ class SmartCityController(object):
             'turn_duration_s': 2.55,
             'left_turn_delay_s': 0.85,
             'right_turn_delay_s': 1.00,
+            'right_swing_out_s': 0.35,   # Mo cua trai nhe truoc khi be PHAI (co khoa mep BEV, 0 = tat)
+            'right_swing_steer': 0.42,   # Do danh lai trai khi mo cua phai
             'post_turn_align_s': 1.15,
             'bev_auto_turn_depth': 130.0,  # BEV tu doan cua khi phia truoc cut & khong co bien (0 = tat)
             'stop_hold_s': 3.2,
@@ -133,6 +135,9 @@ class SmartCityController(object):
         self.delay_sign_visible = False
         self.delay_elapsed_s = 0.0
         self.delay_target_s = 0.0
+        self.swing_sign = None
+        self.swing_elapsed_s = 0.0
+        self.swing_target_s = 0.0
         self.stop_elapsed_s = 0.0
         self.stop_cooldown_s = 0.0
         self.red_missing_t = 0.0
@@ -268,10 +273,30 @@ class SmartCityController(object):
                 break
         return path, dist
 
+    def _is_left_edge_tight(self, ego_road, openings, lidar_state=None):
+        """Kiem tra an toan truoc/trong khi mo cua sang trai:
+        Tra ve True neu sap cham mep trai ngoai sa ban, tuong truoc, hoac vat can LiDAR ben trai."""
+        if ego_road is None:
+            return True
+        if openings['fwd_depth'] > 0.0 and openings['fwd_depth'] < 68.0:
+            return True
+        if lidar_state is not None and getattr(lidar_state, 'active', False):
+            if float(getattr(lidar_state, 'min_left_m', 9.9)) < 0.45:
+                return True
+        outside = self.bev_visible & (ego_road == 0)
+        left_out = outside[PROC_H - 90:PROC_H - 10, :PROC_W // 2]
+        has_l = left_out.any(axis=1)
+        if int(has_l.sum()) >= 10:
+            d_l = float(np.median(left_out[has_l, ::-1].argmax(axis=1) + 1))
+            if d_l < 36.0:
+                return True
+        return False
+
     def _start_turn_delay(self, turn_dir, sign_name, delay_s, sim_t, openings, lidar_state):
-        """Chuyen sang pha DI THANG THEM `delay_s` giay sau khi da di qua bien, roi moi be lai re."""
+        """Chuyen sang pha DI THANG THEM `delay_s` giay sau khi da di qua bien, roi moi mo cua / be lai re."""
         d = max(0.0, float(delay_s))
-        if d <= 0.02:
+        swing_r = float(self.params.get('right_swing_out_s', 0.35)) if turn_dir > 0 else 0.0
+        if d <= 0.02 and swing_r <= 0.02:
             self._start_turn(turn_dir, sign_name, sim_t, openings, lidar_state)
             return
         self.fsm_state = 'DELAY_TURN_LEFT' if turn_dir < 0 else 'DELAY_TURN_RIGHT'
@@ -696,8 +721,18 @@ class SmartCityController(object):
                 self.delay_elapsed_s += dt
             hit_wall_soon = (self.dead_end_t >= 0.30)
             if self.delay_elapsed_s >= self.delay_target_s or hit_wall_soon:
-                self._start_turn(self.delay_dir, self.delay_sign, sim_t, openings, lidar_state)
-                # Fall through ngay sang block TURN_LEFT/TURN_RIGHT o duoi trong cung frame nay!
+                swing_s = float(self.params.get('right_swing_out_s', 0.35))
+                if (self.delay_dir > 0 and swing_s > 0.02 and not hit_wall_soon
+                        and not self._is_left_edge_tight(ego_road, openings, lidar_state)):
+                    self.fsm_state = 'SWING_OUT_RIGHT'
+                    self.swing_elapsed_s = 0.0
+                    self.swing_target_s = swing_s
+                    self.swing_sign = self.delay_sign
+                    self._log(sim_t, 'Mo cua trai nhe (%.2fs) truoc khi re PHAI' % swing_s)
+                    # Fall through ngay sang block SWING_OUT_RIGHT o duoi!
+                else:
+                    self._start_turn(self.delay_dir, self.delay_sign, sim_t, openings, lidar_state)
+                    # Fall through ngay sang block TURN_LEFT/TURN_RIGHT o duoi trong cung frame nay!
             else:
                 # Giua thang on dinh o toc do deu `v_corner` de delay_s ty le thuan chinh xac voi quang duong!
                 steer = 0.0
@@ -718,6 +753,29 @@ class SmartCityController(object):
                 return {
                     'found': ego_road is not None, 'cte': 0.0, 'steer': steer, 'throttle': thr,
                     'mode': self.fsm_state, 'latched_sign': self.delay_sign,
+                    'openings': openings, 'sense_event': sev,
+                }
+
+        # ---- PHA MO CUA SANG TRAI NHE TRUOC KHI RE PHAI (CO KHOA AN TOAN MEP BEV!) ----
+        if self.fsm_state == 'SWING_OUT_RIGHT':
+            self.swing_elapsed_s += dt
+            edge_tight = self._is_left_edge_tight(ego_road, openings, lidar_state)
+            if self.swing_elapsed_s >= self.swing_target_s or edge_tight:
+                if edge_tight and self.swing_elapsed_s < self.swing_target_s:
+                    self._log(sim_t, 'BEV chan mep trai -> ngat mo cua (%.2fs), be PHAI ngay!' % self.swing_elapsed_s)
+                self._start_turn(+1, self.swing_sign, sim_t, openings, lidar_state)
+                # Fall through ngay sang block TURN_RIGHT o duoi!
+            else:
+                swing_mag = float(self.params.get('right_swing_steer', 0.42))
+                steer = float(np.clip(-abs(swing_mag), -steer_lim, steer_lim))
+                self._prev_steer = steer
+                target_v = max(0.18, v_corner)
+                self._throttle += max(-3.0 * dt, min(1.8 * dt, target_v - self._throttle))
+                steer, thr, sev = self.sense.filter_command(steer, self._throttle, lidar_state, dark_zone=dark_zone)
+                self.debug_bev_pts, self.debug_target = [], None
+                return {
+                    'found': ego_road is not None, 'cte': 0.0, 'steer': steer, 'throttle': thr,
+                    'mode': 'SWING_OUT_RIGHT', 'latched_sign': self.swing_sign,
                     'openings': openings, 'sense_event': sev,
                 }
 

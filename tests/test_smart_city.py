@@ -107,7 +107,7 @@ def test_fsm_see_sense_decide():
     #    Only enters DELAY_TURN_RIGHT after sign is truly gone (>= 0.22s), runs FULL right_turn_delay_s,
     #    and runs FULL turn_duration_s (>90 deg, never cut short by aligned_ahead!).
     ctrl.reset()
-    ctrl.update_params({'right_turn_delay_s': 0.50, 'sign_exec_h': 26.0, 'turn_duration_s': 0.60})
+    ctrl.update_params({'right_turn_delay_s': 0.50, 'right_swing_out_s': 0.0, 'sign_exec_h': 26.0, 'turn_duration_s': 0.60})
     tr_big = [{'class_id': 3, 'class_name': 'sign_turn_right', 'conf': 0.9, 'h': 65.0, 'cx': 275.0}]
     ctrl.step(road_str, tr_big, 0.1, 2.0, ran_yolo=True)
     o = ctrl.step(road_str, tr_big, 0.1, 2.1, ran_yolo=True)
@@ -209,6 +209,38 @@ def test_fsm_see_sense_decide():
     for k in range(5):
         o = ctrl.step(road_4way, [], 0.1, 10.0 + k * 0.1, ran_yolo=True)
     assert o['mode'] == 'LANE_FOLLOW', '4-way with open forward must NOT auto-turn: %s' % o['mode']
+
+    # 11. Mo cua re phai (SWING_OUT_RIGHT) + khoa an toan mep trai BEV!
+    # 11a. Duong ben trai rong -> mo cua sang trai (steer < -0.25) trong right_swing_out_s roi chuyen TURN_RIGHT!
+    ctrl.reset()
+    ctrl.update_params({'right_turn_delay_s': 0.20, 'right_swing_out_s': 0.30, 'sign_exec_h': 26.0})
+    road_wide_l = np.full((64, 128), -4.0, dtype=np.float32)
+    road_wide_l[:, 14:108] = 4.0
+    tr_s = [{'class_id': 3, 'class_name': 'sign_turn_right', 'conf': 0.9, 'h': 38.0, 'cx': 275.0}]
+    ctrl.step(road_wide_l, tr_s, 0.1, 11.0, ran_yolo=True)
+    ctrl.step(road_wide_l, tr_s, 0.1, 11.1, ran_yolo=True)
+    # Qua bien (>= 0.22s) -> DELAY_TURN_RIGHT
+    ctrl.step(road_wide_l, [], 0.12, 11.22, ran_yolo=True)
+    o = ctrl.step(road_wide_l, [], 0.12, 11.34, ran_yolo=True)
+    assert o['mode'] == 'DELAY_TURN_RIGHT'
+    # Het delay 0.20s -> vao SWING_OUT_RIGHT (danh trai nhe steer < -0.25!)
+    o = ctrl.step(road_wide_l, [], 0.10, 11.44, ran_yolo=True)
+    assert o['mode'] == 'SWING_OUT_RIGHT' and o['steer'] < -0.25
+    # Het 0.30s mo cua -> chuyen ngay sang TURN_RIGHT (steer > 0.5!)
+    ctrl.step(road_wide_l, [], 0.10, 11.54, ran_yolo=True)
+    o = ctrl.step(road_wide_l, [], 0.12, 11.66, ran_yolo=True)
+    assert o['mode'] == 'TURN_RIGHT' and o['steer'] > 0.5
+
+    # 11b. Mep trai SAT vien ngoai (d_l = 14px < 36px) -> BEV khoa an toan phai bo qua SWING_OUT_RIGHT & re PHAI ngay!
+    ctrl.reset()
+    ctrl.update_params({'right_turn_delay_s': 0.0, 'right_swing_out_s': 0.35, 'sign_exec_h': 26.0})
+    road_tight_l = np.full((64, 128), -4.0, dtype=np.float32)
+    road_tight_l[:, 54:110] = 4.0
+    ctrl.step(road_tight_l, tr_s, 0.1, 12.0, ran_yolo=True)
+    ctrl.step(road_tight_l, tr_s, 0.1, 12.1, ran_yolo=True)
+    ctrl.step(road_tight_l, [], 0.12, 12.22, ran_yolo=True)
+    o = ctrl.step(road_tight_l, [], 0.12, 12.34, ran_yolo=True)
+    assert o['mode'] == 'TURN_RIGHT' and o['steer'] > 0.5, 'BEV guard must skip swing-out near left border: %s' % o['mode']
     print('[OK] test_fsm_see_sense_decide')
 
 
