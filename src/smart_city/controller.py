@@ -65,9 +65,9 @@ class SmartCityController(object):
     @staticmethod
     def default_params():
         return {
-            'v_straight': 0.24,
-            'v_corner': 0.14,
-            'v_speed_limit': 0.15,
+            'v_straight': 0.30,
+            'v_corner': 0.22,
+            'v_speed_limit': 0.22,
             'servo_limit': 1.00,
             'car_length_px': 74.0,
             'wheel_deg_at_limit': 38.0,
@@ -628,7 +628,7 @@ class SmartCityController(object):
         self._prev_steer = steer
 
         approaching_action = self.latched_sign in ('sign_turn_left', 'sign_turn_right', 'sign_no_entry', 'sign_stop')
-        corner_intensity = max(abs(curv_proxy), abs(u_norm), 0.65 if approaching_action else 0.0)
+        corner_intensity = max(abs(curv_proxy), abs(u_norm), 0.45 if approaching_action else 0.0)
         target_v = v_straight - (v_straight - v_corner) * min(1.0, corner_intensity * 1.25)
         target_v = max(v_corner, min(v_straight, target_v))
         rate = 1.4 if target_v > self._throttle else 3.0

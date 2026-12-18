@@ -216,8 +216,9 @@ class SmartCityEngine(object):
         self.logger = None
         self.recorder = None
 
+        self._step_lock = threading.Lock()
         self.armed = False
-        self.soft_start_s = 1.0
+        self.soft_start_s = 0.5
         self._arm_t = 0.0
         self._last_idle_stop_t = 0.0
         self._start_t = time.time()
@@ -262,16 +263,18 @@ class SmartCityEngine(object):
         self._last_step_t = None
 
     def arm(self):
-        self.ctrl.reset()
-        self.armed = True
-        self._arm_t = time.time()
+        with self._step_lock:
+            self.ctrl.reset()
+            self.armed = True
+            self._arm_t = time.time()
 
     def disarm(self):
-        self.armed = False
-        try:
-            self.driver.stop()
-        except Exception:
-            pass
+        with self._step_lock:
+            self.armed = False
+            try:
+                self.driver.stop()
+            except Exception:
+                pass
 
     def emergency_stop(self):
         self.armed = False
@@ -281,10 +284,11 @@ class SmartCityEngine(object):
             pass
 
     def set_param(self, key, val):
-        if key == 'yolo_conf':
-            self.yolo_conf = float(val)
-        else:
-            self.ctrl.update_params({key: float(val)})
+        with self._step_lock:
+            if key == 'yolo_conf':
+                self.yolo_conf = float(val)
+            else:
+                self.ctrl.update_params({key: float(val)})
 
     def save_tuned_config(self, save_path='configs/smart_city_tuned.yaml'):
         payload = {'smart_city': dict(self.ctrl.params)}
@@ -317,6 +321,10 @@ class SmartCityEngine(object):
         if frame is None:
             return None
 
+        with self._step_lock:
+            return self._step_once_locked(frame, frame_id, lidar_state=lidar_state)
+
+    def _step_once_locked(self, frame, frame_id, lidar_state=None):
         now = time.time()
         dt = (now - self._last_step_t) if self._last_step_t is not None else (1.0 / self.control_hz)
         self._last_step_t = now
@@ -392,7 +400,7 @@ class SmartCityEngine(object):
             ])
 
         if self.recorder is not None:
-            vis = self.render_preview_bgr()
+            vis = self._render_preview_locked()
             if vis is not None:
                 self.recorder.write(vis)
 
@@ -413,6 +421,10 @@ class SmartCityEngine(object):
         }
 
     def render_preview_bgr(self):
+        with self._step_lock:
+            return self._render_preview_locked()
+
+    def _render_preview_locked(self):
         if self._last_raw_bgr is None:
             return None
         pw, ph = self.proc_w, self.proc_h
@@ -469,10 +481,11 @@ class SmartCityEngine(object):
         bar_col = (24, 90, 32) if self.armed else (35, 35, 45)
         banner = np.full((34, body.shape[1], 3), bar_col, dtype=np.uint8)
         main_fps = (len(self._fps_dts) / sum(self._fps_dts)) if self._fps_dts and sum(self._fps_dts) > 0 else 0.0
-        txt = '%s | FPS=%.1f | Lane[%s]=%.1fms | SEE[%s]=%.1fms | lai=%+.2f ga=%.2f | obeyed=%d' % (
-            'CHAY THAT' if self.armed else 'DUNG (AN TOAN)',
-            main_fps, self.lane_model.backend, self._last_lane_ms,
-            self.see_model.backend, self._last_see_ms,
+        rd_pct = (100.0 * float(np.mean(self._last_road_logits > 0.0))) if self._last_road_logits is not None else 0.0
+        txt = '%s | FPS=%.1f | Lane=%.1fms(%.0f%%) | SEE=%.1fms | lai=%+.2f ga=%.2f | obeyed=%d' % (
+            'CHAY THAT' if self.armed else 'DUNG',
+            main_fps, self._last_lane_ms, rd_pct,
+            self._last_see_ms,
             float(c['steer']), float(c['throttle']), len(self.ctrl.signs_obeyed),
         )
         cv2.putText(banner, txt, (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.41, (240, 250, 255), 1, cv2.LINE_AA)

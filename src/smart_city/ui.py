@@ -14,8 +14,8 @@ import cv2
 from .runner import SmartCityEngine
 
 SLIDER_SPECS = (
-    ('v_straight', 'TOC DO thang', 0.12, 0.45, 0.01),
-    ('v_corner', 'TOC DO cua / giao lo', 0.10, 0.30, 0.01),
+    ('v_straight', 'TOC DO thang', 0.15, 0.55, 0.01),
+    ('v_corner', 'TOC DO cua / giao lo', 0.14, 0.40, 0.01),
     ('turn_steer_mag', 'BIEN DO lai khi re', 0.50, 1.00, 0.02),
     ('turn_duration_s', 'THOI GIAN re toi da (s)', 0.80, 2.60, 0.05),
     ('right_turn_delay_s', 'TRE re phai qua goc dao (s)', 0.10, 1.40, 0.05),
@@ -53,7 +53,7 @@ class SmartCityUI(object):
         w = self._widgets
         self.img_widget = w.Image(format='jpeg', width=640, height=280)
         self.status_html = w.HTML(
-            value='<b>Trang thai:</b> Chua mo camera | Driver: <code>%s</code> | Lane: <code>%s</code> | SEE: <code>%s</code>'
+            value='<b>SmartCity UI v2.1 (BGR 0..255)</b> | Chua mo camera | Driver: <code>%s</code> | Lane: <code>%s</code> | SEE: <code>%s</code>'
             % (self.engine.driver_kind, self.engine.lane_model.backend, self.engine.see_model.backend)
         )
         self.log_box = w.HTML(value='<pre style="font-size:11px;max-height:110px;overflow:auto;">San sang...</pre>')

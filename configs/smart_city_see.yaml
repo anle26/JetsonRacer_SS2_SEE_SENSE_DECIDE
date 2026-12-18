@@ -23,10 +23,10 @@ smart_city:
   conf_green: 0.65
   yolo_iou: 0.45
 
-  # Toc do khoi diem an toan khi moi dat xe len sa ban Smart City
-  v_straight: 0.24
-  v_corner: 0.14
-  v_speed_limit: 0.15
+  # Toc do khoi diem tren sa ban Smart City (vuot nguong chet ESC ~0.14 de xe chay muot)
+  v_straight: 0.30
+  v_corner: 0.22
+  v_speed_limit: 0.22
   servo_limit: 1.00
 
   # Pure Pursuit BEV (Model 1)
