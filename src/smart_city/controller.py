@@ -71,13 +71,14 @@ class SmartCityController(object):
             'servo_limit': 0.90,
             'car_length_px': 74.0,
             'wheel_deg_at_limit': 38.0,
-            'pp_lookahead_px': 78.0,
-            'pp_gain': 1.15,
-            'half_lane_px': 80.0,
+            'pp_lookahead_px': 74.0,
+            'pp_gain': 1.35,
+            'half_lane_px': 76.0,
             'scale_x': 104.0 / 158.0,
             'scale_y': 104.0 / 115.0,
             'cam_near_offset': 18.0,
-            'sign_latch_h': 14.0,
+            'sign_min_x_frac': 0.50,   # Chi nhan bien lenh nam o NUA BEN PHAI (x >= 50% be rong anh!)
+            'sign_latch_h': 16.0,
             'sign_exec_h': 26.0,
             'vote_window': 5,
             'vote_min_hits': 2,
@@ -86,6 +87,7 @@ class SmartCityController(object):
             'turn_duration_s': 2.20,
             'left_turn_delay_s': 0.50,
             'right_turn_delay_s': 0.70,
+            'post_turn_align_s': 0.85,
             'stop_hold_s': 3.2,
             'stop_cooldown_s': 6.0,
             'speed_limit_duration_s': 8.0,
@@ -116,6 +118,7 @@ class SmartCityController(object):
         self.turn_dir = 0
         self.turn_elapsed_s = 0.0
         self.turn_cooldown_s = 0.0
+        self.post_turn_align_rem_s = 0.0
         self.delay_dir = 0
         self.delay_sign = None
         self.delay_elapsed_s = 0.0
@@ -287,15 +290,42 @@ class SmartCityController(object):
         self.latched_missing_t = 0.0
         self.sign_votes.clear()
 
+    def _filter_right_side_dets(self, yolo_dets):
+        """Chi giu cac bien bao dieu huong nam o BEN PHAI (lan duong cua xe), bo bien ben trai/xa.
+
+        Den giao thong (tl_red/tl_yellow/tl_green) & bien STOP van cho phep vung rong hon (>= 0.35 W).
+        Neu detection thieu truong `cx` (vd unit test gia lap), mac dinh coi la nam ben phai.
+        """
+        if not yolo_dets:
+            return []
+        min_x = float(self.params.get('sign_min_x_frac', 0.50)) * float(PROC_W)
+        wide_min_x = min(min_x, 0.35 * float(PROC_W))
+        kept = []
+        for d in yolo_dets:
+            cx = float(d.get('cx', PROC_W * 0.75))
+            cname = d.get('class_name', '')
+            if cname in ('tl_red', 'tl_yellow', 'tl_green', 'sign_stop'):
+                if cx >= wide_min_x:
+                    kept.append(d)
+            else:
+                if cx >= min_x:
+                    kept.append(d)
+        return kept
+
     def _update_sign_fsm(self, yolo_dets, openings, dt, sim_t, ran_yolo, lidar_state):
         if self.turn_cooldown_s > 0.0:
             self.turn_cooldown_s = max(0.0, self.turn_cooldown_s - dt)
+        if self.post_turn_align_rem_s > 0.0:
+            self.post_turn_align_rem_s = max(0.0, self.post_turn_align_rem_s - dt)
         if self.stop_cooldown_s > 0.0:
             self.stop_cooldown_s = max(0.0, self.stop_cooldown_s - dt)
         if self.speed_limit_rem_s > 0.0:
             self.speed_limit_rem_s = max(0.0, self.speed_limit_rem_s - dt)
         if self.ped_slow_rem_s > 0.0:
             self.ped_slow_rem_s = max(0.0, self.ped_slow_rem_s - dt)
+
+        # Loc chi lay bien ben PHAI (lan cua xe) de ra lenh!
+        yolo_dets = self._filter_right_side_dets(yolo_dets)
 
         latch_h = float(self.params['sign_latch_h'])
         exec_h = float(self.params['sign_exec_h'])
@@ -327,9 +357,16 @@ class SmartCityController(object):
 
         primary = None
         if yolo_dets:
-            big = [d for d in yolo_dets if d['h'] >= latch_h and d['class_name'] != 'tl_green']
+            # Uu tien bien GAN NHAT (h lon nhat) & o mep PHAI; tranh bien NO_ENTRY nho o nga tu phia xa de len bien gan!
+            big = []
+            for d in yolo_dets:
+                if d['class_name'] == 'tl_green':
+                    continue
+                min_h = max(24.0, exec_h * 0.85) if d['class_name'] == 'sign_no_entry' else latch_h
+                if d['h'] >= min_h:
+                    big.append(d)
             if big:
-                primary = max(big, key=lambda d: d['h'])
+                primary = max(big, key=lambda d: float(d['h']) + 0.08 * float(d.get('cx', PROC_W * 0.75)))
 
         if ran_yolo:
             self.sign_votes.append(primary['class_name'] if primary else None)
@@ -341,17 +378,20 @@ class SmartCityController(object):
                 latched_now = max(same, key=lambda d: d['h'])
 
         if self.fsm_state in ('TURN_LEFT', 'TURN_RIGHT'):
-            if self.turn_elapsed_s >= float(self.params['turn_duration_s']) * 0.45:
+            # Chi pre-latch sau 65% cu re va CHI voi bien RAT GAN (h >= 34px) nam o ben phai (vd #7 ngay sau #6)
+            # -> tranh khoa nham bien o xa/nen phong lam xe xoay lien tuc!
+            if self.turn_elapsed_s >= float(self.params['turn_duration_s']) * 0.65:
                 if self.latched_sign is None:
-                    cnt = Counter(v for v in self.sign_votes if v is not None)
-                    if cnt:
-                        winner, hits = cnt.most_common(1)[0]
-                        if hits >= min_hits:
-                            self.latched_sign = winner
-                            self.latched_max_h = primary['h'] if (primary and primary['class_name'] == winner) else latch_h
-                            self.latched_missing_t = 0.0
-                            self.latched_seen_t = 0.0
-                            self._log(sim_t, 'Pre-latch sau cua: %s (h=%.0fpx)' % (winner, self.latched_max_h))
+                    if primary is not None and primary['h'] >= 34.0 and primary['class_name'] != 'sign_no_entry':
+                        cnt = Counter(v for v in self.sign_votes if v is not None)
+                        if cnt:
+                            winner, hits = cnt.most_common(1)[0]
+                            if hits >= min_hits and winner == primary['class_name']:
+                                self.latched_sign = winner
+                                self.latched_max_h = primary['h']
+                                self.latched_missing_t = 0.0
+                                self.latched_seen_t = 0.0
+                                self._log(sim_t, 'Pre-latch sau cua: %s (h=%.0fpx)' % (winner, self.latched_max_h))
                 else:
                     if latched_now is not None:
                         self.latched_max_h = max(self.latched_max_h, latched_now['h'])
@@ -471,14 +511,14 @@ class SmartCityController(object):
                 self._start_turn_delay(+1, ls, min(delay_r, 0.15), sim_t, openings, lidar_state)
 
         elif ls == 'sign_no_entry':
-            if self.latched_max_h >= max(18.0, exec_h * 0.75):
+            if self.latched_max_h >= max(26.0, exec_h):
                 if openings['left'] > 0.25 and openings['left'] > openings['right'] + 0.08:
                     self._start_turn(-1, ls, sim_t, openings, lidar_state,
                                      reason='NO_ENTRY -> nhanh TRAI mo (BEV)')
                 elif openings['right'] > 0.25 and openings['right'] > openings['left'] + 0.08:
                     self._start_turn(+1, ls, sim_t, openings, lidar_state,
                                      reason='NO_ENTRY -> nhanh PHAI mo (BEV)')
-                elif self.latched_max_h >= exec_h * 1.25 or self.latched_missing_t >= 0.15:
+                elif self.latched_max_h >= exec_h * 1.35 or self.latched_missing_t >= 0.15:
                     d = -1 if openings['left'] >= openings['right'] else +1
                     self._start_turn(d, ls, sim_t, openings, lidar_state,
                                      reason='NO_ENTRY -> tranh duong cam')
@@ -590,11 +630,14 @@ class SmartCityController(object):
                 and openings['fwd'] >= 0.72
             )
             if self.turn_elapsed_s >= t_max or aligned_ahead:
-                self._log(sim_t, 'Hoan tat %s (%.2fs/%.2fs) -> bam lan' % (
+                self._log(sim_t, 'Hoan tat %s (%.2fs/%.2fs) -> tra thang & bam lan' % (
                     self.fsm_state, self.turn_elapsed_s, t_max))
                 self.fsm_state = 'LANE_FOLLOW'
                 self.turn_dir = 0
-                self.turn_cooldown_s = 0.0 if self.latched_sign is not None else 0.25
+                # Tra lai ve 0 ngay lap tuc va bat pha on dinh tam lan sau cua!
+                self._prev_steer = 0.0
+                self.post_turn_align_rem_s = float(self.params.get('post_turn_align_s', 0.85))
+                self.turn_cooldown_s = 0.0 if self.latched_sign is not None else 0.55
                 if self.latched_sign is None:
                     self.sign_votes.clear()
             else:
@@ -624,9 +667,12 @@ class SmartCityController(object):
             }
 
         at_junction = (openings['left'] > 0.38 or openings['right'] > 0.38) and openings['fwd_depth'] > 130.0
+        # Ngay sau khi ket thuc cua (post_turn_align_rem_s > 0): TAT force_straight de Pure Pursuit
+        # dung TOAN BO mat duong BEV keo mui xe thang lai giua lan nhanh nhat!
         force_straight = (
-            self.latched_sign in ('sign_go_straight', 'sign_turn_left', 'sign_turn_right', 'sign_no_entry')
-            or at_junction
+            self.post_turn_align_rem_s <= 0.0
+            and (self.latched_sign in ('sign_go_straight', 'sign_turn_left', 'sign_turn_right', 'sign_no_entry')
+                 or at_junction)
         )
         half_lane_px = float(self.params['half_lane_px'])
         path, dist = self._trace_lane_path(ego_road, half_lane_px=half_lane_px, force_straight=force_straight)
@@ -654,6 +700,10 @@ class SmartCityController(object):
 
         ld_px = float(self.params['pp_lookahead_px'])
         pp_gain = float(self.params['pp_gain'])
+        if self.post_turn_align_rem_s > 0.0:
+            # Ngay sau khi thoat cua: giam tam nhin & tang gain de keo mui xe thang vao giua lan nhanh nhat
+            ld_px = max(46.0, ld_px * 0.80)
+            pp_gain = pp_gain * 1.25
         wheel_rad = math.radians(float(self.params['wheel_deg_at_limit']))
         sx = float(self.params['scale_x'])
         sy = float(self.params['scale_y'])
@@ -696,6 +746,8 @@ class SmartCityController(object):
         approaching_action = self.latched_sign in ('sign_turn_left', 'sign_turn_right', 'sign_no_entry', 'sign_stop')
         corner_intensity = max(abs(curv_proxy), abs(u_norm), 0.45 if approaching_action else 0.0)
         target_v = v_straight - (v_straight - v_corner) * min(1.0, corner_intensity * 1.25)
+        if self.post_turn_align_rem_s > 0.0:
+            target_v = min(target_v, v_corner)
         target_v = max(v_corner, min(v_straight, target_v))
         rate = 1.4 if target_v > self._throttle else 3.0
         self._throttle += max(-rate * dt, min(rate * dt, target_v - self._throttle))

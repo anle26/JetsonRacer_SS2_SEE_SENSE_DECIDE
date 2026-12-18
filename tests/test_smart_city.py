@@ -43,6 +43,9 @@ def test_preprocess_and_parking_spec():
     assert pre.enabled and pre.shading_enabled and pre.undistort_enabled
     out = pre.process(np.full((240, 320, 3), 120, dtype=np.uint8))
     assert out.shape == (240, 320, 3)
+    # Kiem tra shading thuc su giam kenh DO o ria goc (chong am hong IMX219)
+    assert pre._inv_r is not None and float(pre._inv_r[0, 319]) < 0.85
+    assert pre._inv_b is not None and float(pre._inv_b[0, 319]) < 0.98
     spec = AckermannParkingSpec()
     assert spec.min_turn_radius_m > 0.15 and spec.min_hold_stop_s >= 3.0
     print('[OK] test_preprocess_and_parking_spec')
@@ -83,9 +86,9 @@ def test_fsm_see_sense_decide():
     o = ctrl.step(road_str, [{'class_id': 9, 'class_name': 'tl_green', 'conf': 0.85, 'h': 20.0}], 0.033, 0.2)
     assert o['mode'] != 'WAIT_RED'
 
-    # 2. SEE NO_ENTRY -> BEV checks left open -> TURN_LEFT
+    # 2. SEE NO_ENTRY (du gan >= 26px) -> BEV checks left open -> TURN_LEFT
     ctrl.reset()
-    ne = [{'class_id': 5, 'class_name': 'sign_no_entry', 'conf': 0.9, 'h': 24.0}]
+    ne = [{'class_id': 5, 'class_name': 'sign_no_entry', 'conf': 0.9, 'h': 28.0, 'cx': 220.0}]
     ctrl.step(road_tl, ne, 0.033, 1.0, ran_yolo=True)
     o = ctrl.step(road_tl, ne, 0.033, 1.1, ran_yolo=True)
     assert o['mode'] == 'TURN_LEFT' and o['steer'] < -0.2
@@ -134,6 +137,36 @@ def test_fsm_see_sense_decide():
     ctrl.step(road_str, sd, 0.033, 4.0, ran_yolo=True)
     o = ctrl.step(road_str, sd, 0.033, 4.1, ran_yolo=True)
     assert o['mode'] == 'STOP_HOLD' and o['throttle'] == 0.0
+
+    # 7. Loc bien BEN PHAI + uu tien bien gan (tranh NO_ENTRY nho o xa) + tra thang sau cua
+    ctrl.reset()
+    ctrl.update_params({'sign_min_x_frac': 0.50, 'left_turn_delay_s': 0.30, 'turn_duration_s': 0.60, 'turn_min_s': 0.45})
+    # Bien o ben TRAI (cx=80 < 160) PHAI bi bo qua!
+    left_side = [{'class_id': 2, 'class_name': 'sign_turn_left', 'conf': 0.95, 'h': 45.0, 'cx': 80.0}]
+    ctrl.step(road_str, left_side, 0.1, 5.0, ran_yolo=True)
+    o = ctrl.step(road_str, left_side, 0.1, 5.1, ran_yolo=True)
+    assert o['mode'] == 'LANE_FOLLOW' and o['latched_sign'] is None, 'Left-side sign must be ignored!'
+
+    # Bien sign_turn_left GAN ben PHAI (cx=275, h=48) + NO_ENTRY NHO o xa (cx=205, h=20)
+    # -> PHAI chon sign_turn_left, di qua -> DELAY_TURN_LEFT -> TURN_LEFT -> tra thang!
+    mixed = [
+        {'class_id': 5, 'class_name': 'sign_no_entry', 'conf': 0.65, 'h': 20.0, 'cx': 205.0},
+        {'class_id': 2, 'class_name': 'sign_turn_left', 'conf': 0.88, 'h': 48.0, 'cx': 275.0},
+    ]
+    ctrl.step(road_str, mixed, 0.1, 5.2, ran_yolo=True)
+    o = ctrl.step(road_str, mixed, 0.1, 5.3, ran_yolo=True)
+    assert o['mode'] == 'ARM_TURN_LEFT' and o['latched_sign'] == 'sign_turn_left'
+    # Di qua bien -> DELAY_TURN_LEFT
+    o = ctrl.step(road_str, [], 0.1, 5.4, ran_yolo=True)
+    assert o['mode'] == 'DELAY_TURN_LEFT'
+    # Het delay 0.30s -> TURN_LEFT
+    for k in range(3):
+        o = ctrl.step(road_str, [], 0.1, 5.5 + k * 0.1, ran_yolo=True)
+    assert o['mode'] == 'TURN_LEFT' and o['steer'] < -0.5
+    # Het thoi gian cua 0.60s -> thoat cua, bat post_turn_align_rem_s > 0
+    for k in range(7):
+        o = ctrl.step(road_str, [], 0.1, 5.8 + k * 0.1, ran_yolo=True)
+    assert o['mode'] == 'LANE_FOLLOW' and ctrl.post_turn_align_rem_s > 0.0
     print('[OK] test_fsm_see_sense_decide')
 
 

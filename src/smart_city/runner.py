@@ -188,9 +188,10 @@ class SmartCityEngine(object):
             onnx_path=self.cfg.get('smart_city.see_onnx', 'models/yolov5nu_see_416.onnx'),
             input_size=int(self.cfg.get('smart_city.see_input_size', 416)),
             backend=self.cfg.get('smart_city.see_backend', 'auto'),
-            conf_default=float(self.cfg.get('smart_city.yolo_conf', 0.42)),
+            conf_default=float(self.cfg.get('smart_city.yolo_conf', 0.36)),
             conf_red=float(self.cfg.get('smart_city.conf_red', 0.30)),
             conf_green=float(self.cfg.get('smart_city.conf_green', 0.65)),
+            conf_no_entry=float(self.cfg.get('smart_city.conf_no_entry', 0.58)),
             iou_thresh=float(self.cfg.get('smart_city.yolo_iou', 0.45)),
             gpu_lock=SHARED_TRT_GPU_LOCK,
         )
@@ -222,6 +223,7 @@ class SmartCityEngine(object):
         self._arm_t = 0.0
         self._sent_steer = 0.0
         self._sent_thr = 0.0
+        self._prev_ctrl_mode = 'LANE_FOLLOW'
         self._last_idle_stop_t = 0.0
         self._start_t = time.time()
         self._last_step_t = None
@@ -236,7 +238,7 @@ class SmartCityEngine(object):
         self._last_road_logits = None
         self._last_ctrl = None
         self._fps_dts = []
-        self.yolo_conf = float(self.cfg.get('smart_city.yolo_conf', 0.42))
+        self.yolo_conf = float(self.cfg.get('smart_city.yolo_conf', 0.36))
 
     def open_camera(self):
         if self.grabber is not None:
@@ -267,6 +269,7 @@ class SmartCityEngine(object):
     def arm(self):
         with self._step_lock:
             self.ctrl.reset()
+            self._prev_ctrl_mode = 'LANE_FOLLOW'
             self.armed = True
             self._arm_t = time.time()
 
@@ -376,13 +379,26 @@ class SmartCityEngine(object):
         )
         self._last_ctrl = ctrl_out
 
+        cur_mode = ctrl_out['mode']
+        exiting_turn = (
+            self._prev_ctrl_mode in ('TURN_LEFT', 'TURN_RIGHT')
+            and cur_mode not in ('TURN_LEFT', 'TURN_RIGHT')
+        )
+        self._prev_ctrl_mode = cur_mode
+
         out_steer, out_thr = 0.0, 0.0
         if self.armed:
             ramp = min(1.0, max(0.0, (now - self._arm_t) / max(0.05, self.soft_start_s)))
             tgt_steer = float(ctrl_out['steer'])
             tgt_thr = float(ctrl_out['throttle']) * ramp
-            # Slew-rate du nhanh de be lai cua 90 do trong ~0.18s nhung van muot ga tranh giat dong
-            max_ds = max(0.12, 5.0 * dt)
+            if exiting_turn:
+                # Vua ket thuc cu re -> tra banh lai ngay ve gan 0 de tranh over-steer lech khoi lan!
+                self._sent_steer = max(-0.25, min(0.25, tgt_steer))
+            # Slew-rate du nhanh de be lai cua 90 do & can thang sau cua nhanh hon
+            if self.ctrl.post_turn_align_rem_s > 0.0:
+                max_ds = max(0.22, 8.0 * dt)
+            else:
+                max_ds = max(0.12, 5.0 * dt)
             max_dt_up = max(0.03, 0.60 * dt)
             max_dt_dn = max(0.08, 3.0 * dt)
             self._sent_steer += max(-max_ds, min(max_ds, tgt_steer - self._sent_steer))
@@ -463,13 +479,22 @@ class SmartCityEngine(object):
             ov[full_mask > 0] = (38, 175, 42)
             panel1 = cv2.addWeighted(ov, 0.42, panel1, 0.58, 0)
         cv2.line(panel1, (0, roi_y0), (pw, roi_y0), (0, 220, 255), 1)
+        # Ve vach ranh gioi vung nhan lenh bien bao BEN PHAI (x >= sign_min_x_frac * pw)
+        min_x_px = int(round(float(self.ctrl.params.get('sign_min_x_frac', 0.50)) * pw))
+        for y_dash in range(0, ph, 10):
+            cv2.line(panel1, (min_x_px, y_dash), (min_x_px, min(ph - 1, y_dash + 5)), (255, 220, 0), 1)
+        cv2.putText(panel1, 'BIEN PHAI ->', (min(pw - 76, min_x_px + 3), 13),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.34, (255, 220, 0), 1, cv2.LINE_AA)
+
         for d in self._last_see_dets:
             x1, y1, x2, y2 = [int(round(v)) for v in d['bbox']]
-            col = SEE_COLORS_BGR.get(d['class_id'], (0, 255, 255))
-            cv2.rectangle(panel1, (x1, y1), (x2, y2), col, 2)
-            lbl = '%s %.2f (%dpx)' % (SEE_SHORT.get(d['class_id'], d['class_name']), d['conf'], int(round(d['h'])))
+            in_right = (float(d.get('cx', 0.0)) >= min_x_px) or (d['class_name'] in ('tl_red', 'tl_yellow', 'tl_green', 'sign_stop'))
+            col = SEE_COLORS_BGR.get(d['class_id'], (0, 255, 255)) if in_right else (130, 130, 130)
+            cv2.rectangle(panel1, (x1, y1), (x2, y2), col, 2 if in_right else 1)
+            tag = '' if in_right else '[BO] '
+            lbl = '%s%s %.2f (%dpx)' % (tag, SEE_SHORT.get(d['class_id'], d['class_name']), d['conf'], int(round(d['h'])))
             cv2.putText(panel1, lbl, (max(2, x1), max(14, y1 - 3)),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.38, col, 1, cv2.LINE_AA)
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.36, col, 1, cv2.LINE_AA)
 
         panel2 = np.zeros((ph, pw, 3), dtype=np.uint8)
         if self.ctrl.debug_road_bev is not None:

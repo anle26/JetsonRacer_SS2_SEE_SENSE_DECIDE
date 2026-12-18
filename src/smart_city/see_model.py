@@ -74,8 +74,8 @@ def letterbox_bgr(img, new_size=416, color=(114, 114, 114)):
 
 
 def decode_yolo_output(raw_out, img_w, img_h, ratio, pad_x, pad_y,
-                       conf_default=0.42, conf_red=0.30, conf_green=0.65,
-                       iou_thresh=0.45, classes=SEE_CLASSES):
+                       conf_default=0.36, conf_red=0.30, conf_green=0.65,
+                       conf_no_entry=0.58, iou_thresh=0.45, classes=SEE_CLASSES):
     arr = np.asarray(raw_out, dtype=np.float32)
     if arr.ndim == 3:
         arr = arr[0]
@@ -106,6 +106,8 @@ def decode_yolo_output(raw_out, img_w, img_h, ratio, pad_x, pad_y,
             th = float(conf_red)
         elif cname == 'tl_green':
             th = float(conf_green)
+        elif cname == 'sign_no_entry':
+            th = max(float(conf_default), float(conf_no_entry))
         else:
             th = float(conf_default)
         if float(scores[i]) >= th:
@@ -162,14 +164,16 @@ class SeeYoloModel(object):
     """Chay YOLO SEE bang TensorRT FP16 (Jetson Nano) hoac ONNX/cv2.dnn (PC)."""
 
     def __init__(self, engine_path='models/yolov5nu_see_416.engine', onnx_path=None,
-                 input_size=416, backend='auto', conf_default=0.42, conf_red=0.30,
-                 conf_green=0.65, iou_thresh=0.45, classes=SEE_CLASSES, gpu_lock=None):
+                 input_size=416, backend='auto', conf_default=0.36, conf_red=0.30,
+                 conf_green=0.65, conf_no_entry=0.58, iou_thresh=0.45,
+                 classes=SEE_CLASSES, gpu_lock=None):
         self.engine_path = engine_path
         self.onnx_path = onnx_path or (os.path.splitext(engine_path)[0] + '.onnx')
         self.input_size = int(input_size)
         self.conf_default = float(conf_default)
         self.conf_red = float(conf_red)
         self.conf_green = float(conf_green)
+        self.conf_no_entry = float(conf_no_entry)
         self.iou_thresh = float(iou_thresh)
         self.classes = tuple(classes)
         self._gpu_lock = gpu_lock if gpu_lock is not None else SHARED_TRT_GPU_LOCK
@@ -235,7 +239,7 @@ class SeeYoloModel(object):
         return decode_yolo_output(
             raw, w, h, ratio, pad_x, pad_y,
             conf_default=c_def, conf_red=self.conf_red, conf_green=self.conf_green,
-            iou_thresh=self.iou_thresh, classes=self.classes,
+            conf_no_entry=self.conf_no_entry, iou_thresh=self.iou_thresh, classes=self.classes,
         )
 
     def close(self):
