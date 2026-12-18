@@ -37,12 +37,12 @@ control:
     steering_channel: 0
     throttle_channel: 1
     command_timeout_s: 0.8
-    # Gioi han an toan chong ket co khi servo gay sut ap 5V (brownout reboot Jetson Nano!)
-    steering_gain: -0.85
+    # Mo goc lai manh (+/-0.90) de cua gon 90 do tren sa ban, van chua 10% dem tranh kich co khi
+    steering_gain: -1.00
     steering_offset: 0.0
-    steering_output_min: -0.65
-    steering_output_max: 0.65
-    throttle_gain: 0.90
+    steering_output_min: -0.90
+    steering_output_max: 0.90
+    throttle_gain: 1.00
     pulse_width_range: [750, 2250]
 
 logging:

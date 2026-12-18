@@ -65,10 +65,10 @@ class SmartCityController(object):
     @staticmethod
     def default_params():
         return {
-            'v_straight': 0.30,
-            'v_corner': 0.22,
-            'v_speed_limit': 0.22,
-            'servo_limit': 1.00,
+            'v_straight': 0.28,
+            'v_corner': 0.23,
+            'v_speed_limit': 0.21,
+            'servo_limit': 0.90,
             'car_length_px': 74.0,
             'wheel_deg_at_limit': 38.0,
             'pp_lookahead_px': 78.0,
@@ -77,15 +77,15 @@ class SmartCityController(object):
             'scale_x': 104.0 / 158.0,
             'scale_y': 104.0 / 115.0,
             'cam_near_offset': 18.0,
-            'sign_latch_h': 16.0,
-            'sign_exec_h': 32.0,
+            'sign_latch_h': 14.0,
+            'sign_exec_h': 22.0,
             'vote_window': 5,
             'vote_min_hits': 2,
-            'turn_steer_mag': 0.92,
-            'turn_min_s': 0.75,
-            'turn_duration_s': 1.55,
-            'right_turn_delay_s': 0.65,
-            'right_wall_delay_s': 0.35,
+            'turn_steer_mag': 0.95,
+            'turn_min_s': 1.45,
+            'turn_duration_s': 2.20,
+            'right_turn_delay_s': 0.25,
+            'right_wall_delay_s': 0.15,
             'stop_hold_s': 3.2,
             'stop_cooldown_s': 6.0,
             'speed_limit_duration_s': 8.0,
@@ -418,22 +418,24 @@ class SmartCityController(object):
 
         elif ls == 'sign_turn_left':
             close_enough = self.latched_max_h >= exec_h
-            wall_ahead = openings['fwd_depth'] < 150.0 and openings['left'] > 0.28
+            wall_ahead = openings['fwd_depth'] < 165.0 and openings['left'] > 0.22
             passed_sign = close_enough and (
-                self.latched_missing_t >= 0.08
-                or (latched_now is not None and latched_now['h'] >= exec_h * 1.25)
+                self.latched_missing_t >= 0.05
+                or (latched_now is not None and latched_now['h'] >= exec_h * 1.15)
             )
             if (close_enough and wall_ahead) or passed_sign or (
-                    self.latched_max_h >= 24.0 and openings['fwd_depth'] < 125.0):
+                    self.latched_max_h >= max(16.0, exec_h * 0.80) and openings['fwd_depth'] < 135.0):
                 self._start_turn(-1, ls, sim_t, openings, lidar_state)
 
         elif ls == 'sign_turn_right':
             wall_d = float(self.params['right_wall_delay_s'])
             corn_d = float(self.params['right_turn_delay_s'])
-            wall_turn = (self.latched_max_h >= 24.0 and self.latched_missing_t >= wall_d
-                         and openings['fwd_depth'] < 115.0)
-            corner_turn = (self.latched_max_h >= max(exec_h, 28.0) and self.latched_missing_t >= corn_d)
-            if wall_turn or corner_turn:
+            # Kich hoat ngay khi bien da phong to >= exec_h * 1.35 hoac vua troi khoi mep phai + tre ngan
+            big_close = (latched_now is not None and latched_now['h'] >= exec_h * 1.35)
+            wall_turn = (self.latched_max_h >= max(16.0, exec_h * 0.80) and self.latched_missing_t >= wall_d
+                         and openings['fwd_depth'] < 135.0)
+            corner_turn = (self.latched_max_h >= exec_h and self.latched_missing_t >= corn_d)
+            if big_close or wall_turn or corner_turn:
                 self._start_turn(+1, ls, sim_t, openings, lidar_state)
 
         elif ls == 'sign_no_entry':
@@ -517,27 +519,29 @@ class SmartCityController(object):
 
         if self.fsm_state in ('TURN_LEFT', 'TURN_RIGHT'):
             self.turn_elapsed_s += dt
-            t_min = float(self.params['turn_min_s'])
             t_max = float(self.params['turn_duration_s'])
+            # Khong bao gio ket thuc cua qua som truoc 72% thoi gian cua (tranh aligned_ahead ngat cua khi moi quay 25 deg!)
+            t_min = max(float(self.params['turn_min_s']), t_max * 0.72)
             aligned_ahead = (
                 self.turn_elapsed_s >= t_min
-                and openings['fwd_depth'] >= 165.0
-                and openings['fwd'] >= 0.58
+                and openings['fwd_depth'] >= 190.0
+                and openings['fwd'] >= 0.72
             )
             if self.turn_elapsed_s >= t_max or aligned_ahead:
-                self._log(sim_t, 'Hoan tat %s (%.2fs) -> bam lan' % (self.fsm_state, self.turn_elapsed_s))
+                self._log(sim_t, 'Hoan tat %s (%.2fs/%.2fs) -> bam lan' % (
+                    self.fsm_state, self.turn_elapsed_s, t_max))
                 self.fsm_state = 'LANE_FOLLOW'
                 self.turn_dir = 0
-                self.turn_cooldown_s = 0.0 if self.latched_sign is not None else 0.20
+                self.turn_cooldown_s = 0.0 if self.latched_sign is not None else 0.25
                 if self.latched_sign is None:
                     self.sign_votes.clear()
             else:
+                # Giu het goc lai cua de om tron cua 90 do tren sa ban that!
                 turn_mag = float(self.params['turn_steer_mag'])
                 steer = float(np.clip(self.turn_dir * turn_mag, -steer_lim, steer_lim))
-                steer = 0.78 * steer + 0.22 * self._prev_steer
                 self._prev_steer = steer
-                target_v = max(0.11, v_corner)
-                self._throttle += max(-3.0 * dt, min(1.4 * dt, target_v - self._throttle))
+                target_v = max(0.18, v_corner)
+                self._throttle += max(-3.0 * dt, min(1.8 * dt, target_v - self._throttle))
                 steer, thr, sev = self.sense.filter_command(steer, self._throttle, lidar_state, dark_zone=dark_zone)
                 self.debug_bev_pts, self.debug_target = [], None
                 return {

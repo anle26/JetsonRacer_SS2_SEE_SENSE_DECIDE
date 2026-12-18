@@ -15,13 +15,13 @@ from .runner import SmartCityEngine
 
 SLIDER_SPECS = (
     ('v_straight', 'TOC DO thang', 0.15, 0.55, 0.01),
-    ('v_corner', 'TOC DO cua / giao lo', 0.14, 0.40, 0.01),
-    ('turn_steer_mag', 'BIEN DO lai khi re', 0.50, 1.00, 0.02),
-    ('turn_duration_s', 'THOI GIAN re toi da (s)', 0.80, 2.60, 0.05),
-    ('right_turn_delay_s', 'TRE re phai qua goc dao (s)', 0.10, 1.40, 0.05),
+    ('v_corner', 'TOC DO cua / giao lo', 0.15, 0.42, 0.01),
+    ('turn_steer_mag', 'BIEN DO lai khi re', 0.60, 1.00, 0.02),
+    ('turn_duration_s', 'THOI GIAN re 90 deg (s)', 0.80, 4.00, 0.05),
+    ('right_turn_delay_s', 'TRE re phai qua goc (s)', 0.00, 1.20, 0.05),
     ('yolo_conf', 'NGUONG tu tin YOLO SEE', 0.25, 0.75, 0.02),
-    ('sign_exec_h', 'CHIEU CAO bien thuc thi (px)', 18.0, 50.0, 1.0),
-    ('servo_limit', 'GOC LAI TOI DA', 0.40, 1.00, 0.05),
+    ('sign_exec_h', 'CHIEU CAO bien re (px)', 14.0, 45.0, 1.0),
+    ('servo_limit', 'GOC LAI TOI DA', 0.50, 1.00, 0.05),
 )
 
 
@@ -53,7 +53,7 @@ class SmartCityUI(object):
         w = self._widgets
         self.img_widget = w.Image(format='jpeg', width=640, height=280)
         self.status_html = w.HTML(
-            value='<b>SmartCity UI v2.1 (BGR 0..255)</b> | Chua mo camera | Driver: <code>%s</code> | Lane: <code>%s</code> | SEE: <code>%s</code>'
+            value='<b>SmartCity UI v2.2 (Sharp 90deg Turn)</b> | Chua mo camera | Driver: <code>%s</code> | Lane: <code>%s</code> | SEE: <code>%s</code>'
             % (self.engine.driver_kind, self.engine.lane_model.backend, self.engine.see_model.backend)
         )
         self.log_box = w.HTML(value='<pre style="font-size:11px;max-height:110px;overflow:auto;">San sang...</pre>')

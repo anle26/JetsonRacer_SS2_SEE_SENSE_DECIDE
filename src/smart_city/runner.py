@@ -218,7 +218,7 @@ class SmartCityEngine(object):
 
         self._step_lock = threading.Lock()
         self.armed = False
-        self.soft_start_s = 1.2
+        self.soft_start_s = 0.8
         self._arm_t = 0.0
         self._sent_steer = 0.0
         self._sent_thr = 0.0
@@ -381,10 +381,10 @@ class SmartCityEngine(object):
             ramp = min(1.0, max(0.0, (now - self._arm_t) / max(0.05, self.soft_start_s)))
             tgt_steer = float(ctrl_out['steer'])
             tgt_thr = float(ctrl_out['throttle']) * ramp
-            # Gioi han toc do be lai & tang ga (slew-rate) chong xung dong servo/motor gay sut ap 5V!
-            max_ds = max(0.05, 1.8 * dt)
-            max_dt_up = max(0.02, 0.35 * dt)
-            max_dt_dn = max(0.05, 2.5 * dt)
+            # Slew-rate du nhanh de be lai cua 90 do trong ~0.18s nhung van muot ga tranh giat dong
+            max_ds = max(0.12, 5.0 * dt)
+            max_dt_up = max(0.03, 0.60 * dt)
+            max_dt_dn = max(0.08, 3.0 * dt)
             self._sent_steer += max(-max_ds, min(max_ds, tgt_steer - self._sent_steer))
             if tgt_thr >= self._sent_thr:
                 self._sent_thr += min(max_dt_up, tgt_thr - self._sent_thr)
@@ -484,7 +484,10 @@ class SmartCityEngine(object):
 
         c = self._last_ctrl or {'mode': 'IDLE', 'latched_sign': None, 'steer': 0.0, 'throttle': 0.0}
         op = self.ctrl.debug_open
-        cv2.putText(panel2, 'FSM: %s' % c['mode'], (8, 22),
+        mode_txt = c['mode']
+        if mode_txt in ('TURN_LEFT', 'TURN_RIGHT'):
+            mode_txt = '%s (%.1f/%.1fs)' % (mode_txt, self.ctrl.turn_elapsed_s, float(self.ctrl.params['turn_duration_s']))
+        cv2.putText(panel2, 'FSM: %s' % mode_txt, (8, 22),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.48, (80, 240, 255), 1, cv2.LINE_AA)
         cv2.putText(panel2, 'LATCH: %s' % (c['latched_sign'] or 'NONE'), (8, 42),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.44, (120, 255, 160), 1, cv2.LINE_AA)
