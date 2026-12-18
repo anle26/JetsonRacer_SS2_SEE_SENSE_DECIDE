@@ -24,6 +24,9 @@ smart_city:
   conf_green: 0.65
   conf_no_entry: 0.58
   yolo_iou: 0.45
+  # Xac minh huong mui ten trang ben trong bien xanh (chong nham LEFT/STRAIGHT -> RIGHT khi doi phong nen!)
+  arrow_verify: true
+  arrow_templates: configs/arrow_templates.json
 
   # Toc do va goc lai cho xe khoe tren sa ban Smart City
   v_straight: 0.28

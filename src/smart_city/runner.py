@@ -194,6 +194,8 @@ class SmartCityEngine(object):
             conf_no_entry=float(self.cfg.get('smart_city.conf_no_entry', 0.58)),
             iou_thresh=float(self.cfg.get('smart_city.yolo_iou', 0.45)),
             gpu_lock=SHARED_TRT_GPU_LOCK,
+            arrow_verify=bool(self.cfg.get('smart_city.arrow_verify', True)),
+            arrow_templates_path=self.cfg.get('smart_city.arrow_templates', 'configs/arrow_templates.json'),
         )
 
         ctrl_params = SmartCityController.default_params()

@@ -23,7 +23,7 @@ from smart_city.decide import AckermannParkingSpec  # noqa: E402
 from smart_city.lane_model import LaneRoadModel  # noqa: E402
 from smart_city.preprocess import SeeImagePreprocessor  # noqa: E402
 from smart_city.runner import SmartCityEngine  # noqa: E402
-from smart_city.see_model import SeeYoloModel  # noqa: E402
+from smart_city.see_model import DirectionalArrowVerifier, SeeYoloModel  # noqa: E402
 from smart_city.sense import LidarState  # noqa: E402
 
 
@@ -294,8 +294,43 @@ def test_engine_synthetic_and_log():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_arrow_verifier():
+    av = DirectionalArrowVerifier(os.path.join(ROOT, 'configs', 'arrow_templates.json'))
+    assert av.enabled and len(av.templates) == 3
+
+    def _draw_blue_sign(kind):
+        # Tao anh gia lap bien tron xanh + mui ten trang tren nen phong tu do
+        im = np.full((60, 60, 3), (120, 125, 130), dtype=np.uint8)
+        cv2.circle(im, (30, 30), 22, (165, 95, 45), -1)
+        if kind == 'sign_turn_left':
+            cv2.rectangle(im, (33, 21), (39, 46), (240, 240, 240), -1)
+            cv2.rectangle(im, (21, 20), (38, 26), (240, 240, 240), -1)
+            pts = np.array([[14, 23], [24, 15], [24, 31]], np.int32)
+            cv2.fillPoly(im, [pts], (240, 240, 240))
+        elif kind == 'sign_turn_right':
+            cv2.rectangle(im, (21, 21), (27, 46), (240, 240, 240), -1)
+            cv2.rectangle(im, (22, 20), (39, 26), (240, 240, 240), -1)
+            pts = np.array([[46, 23], [36, 15], [36, 31]], np.int32)
+            cv2.fillPoly(im, [pts], (240, 240, 240))
+        elif kind == 'sign_go_straight':
+            cv2.rectangle(im, (27, 22), (33, 46), (240, 240, 240), -1)
+            pts = np.array([[30, 12], [21, 24], [39, 24]], np.int32)
+            cv2.fillPoly(im, [pts], (240, 240, 240))
+        return im
+
+    import cv2  # noqa: E402
+    for true_cls in ('sign_turn_left', 'sign_turn_right', 'sign_go_straight'):
+        img = _draw_blue_sign(true_cls)
+        # Gia lap YOLO bi lech nhan sang sign_turn_right -> ArrowVerifier phai sua ve dung true_cls!
+        dets = [{'class_id': 3, 'class_name': 'sign_turn_right', 'conf': 0.80, 'bbox': [8.0, 8.0, 52.0, 52.0]}]
+        av.verify_detections(img, dets)
+        assert dets[0]['class_name'] == true_cls, 'Expected %s, got %s' % (true_cls, dets[0]['class_name'])
+    print('[OK] test_arrow_verifier')
+
+
 def main():
     test_preprocess_and_parking_spec()
+    test_arrow_verifier()
     test_real_models()
     test_fsm_see_sense_decide()
     test_engine_synthetic_and_log()

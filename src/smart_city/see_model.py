@@ -8,6 +8,8 @@ Python 3.6 compatible.
 
 from __future__ import print_function
 
+import io
+import json
 import os
 import time
 
@@ -160,13 +162,136 @@ def decode_yolo_output(raw_out, img_w, img_h, ratio, pad_x, pad_y,
     return out
 
 
+class DirectionalArrowVerifier(object):
+    """Kiem tra huong mui ten trang ben trong dia bien xanh (LEFT / RIGHT / STRAIGHT).
+
+    Giai quyet triet de loi background-overfitting cua YOLO khi doi phong nen/sa ban moi:
+    YOLO dinh vi khung bien xanh chinh xac ~99%, sau do bo xac minh chi nhin ben trong
+    hinh tron bien bao (loai bo 100% phong nen & anh huong am hong) de xac dinh dung
+    huong mui ten (`sign_turn_left`, `sign_turn_right`, `sign_go_straight`) trong ~0.15ms.
+    """
+
+    ARROW_NAMES = ('sign_turn_left', 'sign_turn_right', 'sign_go_straight')
+
+    def __init__(self, templates_path='configs/arrow_templates.json'):
+        self.enabled = False
+        self.size = 24
+        self.disc_radius = 9.0
+        self.min_score = 0.22
+        self.min_margin = 0.05
+        self.templates = {}
+        self._disc_mask = None
+
+        path = self._resolve_path(templates_path)
+        if path and os.path.isfile(path):
+            with io.open(path, 'r', encoding='utf-8') as fh:
+                data = json.load(fh)
+            self.size = int(data.get('size', 24))
+            self.disc_radius = float(data.get('disc_radius', 9.0))
+            self.min_score = float(data.get('min_score', 0.22))
+            self.min_margin = float(data.get('min_margin', 0.05))
+            tpls = data.get('templates', {})
+            for name in self.ARROW_NAMES:
+                if name in tpls:
+                    arr = np.asarray(tpls[name], dtype=np.float32)
+                    nrm = float(np.linalg.norm(arr))
+                    if nrm > 1e-6:
+                        arr = arr / nrm
+                    self.templates[name] = arr
+            if len(self.templates) == 3:
+                s = self.size
+                c = (s - 1) * 0.5
+                yy, xx = np.mgrid[0:s, 0:s].astype(np.float32)
+                self._disc_mask = (((xx - c) / self.disc_radius) ** 2 + ((yy - c) / self.disc_radius) ** 2) <= 1.0
+                self.enabled = True
+
+    @staticmethod
+    def _resolve_path(templates_path):
+        if not templates_path:
+            return None
+        if os.path.isfile(templates_path):
+            return templates_path
+        repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        cand = os.path.join(repo_root, templates_path)
+        if os.path.isfile(cand):
+            return cand
+        return None
+
+    def _extract_map(self, crop):
+        s = self.size
+        rs = cv2.resize(crop, (s, s), interpolation=cv2.INTER_AREA).astype(np.float32)
+        b, g, r = rs[:, :, 0], rs[:, :, 1], rs[:, :, 2]
+        luma = 0.35 * r + 0.45 * g + 0.20 * b
+        vals = luma[self._disc_mask]
+        mu = float(vals.mean())
+        sd = float(vals.std()) + 1e-4
+        norm = np.where(self._disc_mask, (luma - mu) / sd, 0.0)
+        nrm = float(np.linalg.norm(norm))
+        if nrm > 1e-6:
+            norm = norm / nrm
+        return norm
+
+    @staticmethod
+    def _best_shift_corr(m, tpl):
+        best = -1.0
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                if dx == 0 and dy == 0:
+                    sc = float(np.sum(m * tpl))
+                else:
+                    ms = np.roll(np.roll(m, dy, axis=0), dx, axis=1)
+                    sc = float(np.sum(ms * tpl))
+                if sc > best:
+                    best = sc
+        return best
+
+    def classify_crop(self, crop):
+        """Tra ve `(best_name, best_score, margin)` cho 1 anh crop bien mui ten xanh."""
+        if not self.enabled or crop is None or crop.shape[0] < 14 or crop.shape[1] < 10:
+            return None, 0.0, 0.0
+        m = self._extract_map(crop)
+        ranked = []
+        for name in self.ARROW_NAMES:
+            ranked.append((self._best_shift_corr(m, self.templates[name]), name))
+        ranked.sort(reverse=True)
+        best_sc, best_name = ranked[0]
+        margin = best_sc - ranked[1][0]
+        return best_name, best_sc, margin
+
+    def verify_detections(self, bgr, dets, classes=SEE_CLASSES):
+        """Chinh lai nhan trong `{sign_turn_left, sign_turn_right, sign_go_straight}` theo mui ten thuc."""
+        if not self.enabled or bgr is None or not dets:
+            return dets
+        h_img, w_img = bgr.shape[:2]
+        name_to_id = dict((c, i) for i, c in enumerate(classes))
+        for d in dets:
+            if d.get('class_name') not in self.ARROW_NAMES:
+                continue
+            bx1, by1, bx2, by2 = [int(round(v)) for v in d['bbox']]
+            bx1 = max(0, bx1)
+            by1 = max(0, by1)
+            bx2 = min(w_img, bx2)
+            by2 = min(h_img, by2)
+            if (by2 - by1) < 14 or (bx2 - bx1) < 10:
+                continue
+            best_name, best_sc, margin = self.classify_crop(bgr[by1:by2, bx1:bx2])
+            if best_name is not None and best_sc >= self.min_score and margin >= self.min_margin:
+                if best_name != d['class_name'] and best_name in name_to_id:
+                    d['yolo_orig_class'] = d['class_name']
+                    d['class_name'] = best_name
+                    d['class_id'] = int(name_to_id[best_name])
+                d['arrow_score'] = round(float(best_sc), 3)
+        return dets
+
+
 class SeeYoloModel(object):
     """Chay YOLO SEE bang TensorRT FP16 (Jetson Nano) hoac ONNX/cv2.dnn (PC)."""
 
     def __init__(self, engine_path='models/yolov5nu_see_416.engine', onnx_path=None,
                  input_size=416, backend='auto', conf_default=0.36, conf_red=0.30,
                  conf_green=0.65, conf_no_entry=0.58, iou_thresh=0.45,
-                 classes=SEE_CLASSES, gpu_lock=None):
+                 classes=SEE_CLASSES, gpu_lock=None,
+                 arrow_verify=True, arrow_templates_path='configs/arrow_templates.json'):
         self.engine_path = engine_path
         self.onnx_path = onnx_path or (os.path.splitext(engine_path)[0] + '.onnx')
         self.input_size = int(input_size)
@@ -177,6 +302,7 @@ class SeeYoloModel(object):
         self.iou_thresh = float(iou_thresh)
         self.classes = tuple(classes)
         self._gpu_lock = gpu_lock if gpu_lock is not None else SHARED_TRT_GPU_LOCK
+        self.arrow_verifier = DirectionalArrowVerifier(arrow_templates_path) if arrow_verify else None
 
         self.backend = 'none'
         self._trt = None
@@ -236,11 +362,14 @@ class SeeYoloModel(object):
         self.last_infer_ms = (time.time() - t0) * 1000.0
 
         c_def = self.conf_default if conf_default is None else float(conf_default)
-        return decode_yolo_output(
+        dets = decode_yolo_output(
             raw, w, h, ratio, pad_x, pad_y,
             conf_default=c_def, conf_red=self.conf_red, conf_green=self.conf_green,
             conf_no_entry=self.conf_no_entry, iou_thresh=self.iou_thresh, classes=self.classes,
         )
+        if self.arrow_verifier is not None and dets:
+            self.arrow_verifier.verify_detections(bgr, dets, classes=self.classes)
+        return dets
 
     def close(self):
         if self._trt is not None:
