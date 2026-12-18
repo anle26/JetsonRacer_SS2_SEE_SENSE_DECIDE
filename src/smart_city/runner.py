@@ -218,8 +218,10 @@ class SmartCityEngine(object):
 
         self._step_lock = threading.Lock()
         self.armed = False
-        self.soft_start_s = 0.5
+        self.soft_start_s = 1.2
         self._arm_t = 0.0
+        self._sent_steer = 0.0
+        self._sent_thr = 0.0
         self._last_idle_stop_t = 0.0
         self._start_t = time.time()
         self._last_step_t = None
@@ -377,11 +379,24 @@ class SmartCityEngine(object):
         out_steer, out_thr = 0.0, 0.0
         if self.armed:
             ramp = min(1.0, max(0.0, (now - self._arm_t) / max(0.05, self.soft_start_s)))
-            out_steer = float(ctrl_out['steer'])
-            out_thr = float(ctrl_out['throttle']) * ramp
+            tgt_steer = float(ctrl_out['steer'])
+            tgt_thr = float(ctrl_out['throttle']) * ramp
+            # Gioi han toc do be lai & tang ga (slew-rate) chong xung dong servo/motor gay sut ap 5V!
+            max_ds = max(0.05, 1.8 * dt)
+            max_dt_up = max(0.02, 0.35 * dt)
+            max_dt_dn = max(0.05, 2.5 * dt)
+            self._sent_steer += max(-max_ds, min(max_ds, tgt_steer - self._sent_steer))
+            if tgt_thr >= self._sent_thr:
+                self._sent_thr += min(max_dt_up, tgt_thr - self._sent_thr)
+            else:
+                self._sent_thr += max(-max_dt_dn, tgt_thr - self._sent_thr)
+            out_steer = float(self._sent_steer)
+            out_thr = float(self._sent_thr)
             self.driver.set(out_steer, out_thr)
         elif now - self._last_idle_stop_t >= 0.25:
             self._last_idle_stop_t = now
+            self._sent_steer = 0.0
+            self._sent_thr = 0.0
             self.driver.stop()
 
         ls = lidar_state if lidar_state is not None else LidarState(active=False)

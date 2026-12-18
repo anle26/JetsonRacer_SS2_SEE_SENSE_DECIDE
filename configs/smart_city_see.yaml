@@ -16,18 +16,19 @@ smart_city:
   see_backend: auto
   see_input_size: 416
   preprocess_config: configs/preprocess_see.json
-  detect_hz: 10.0
+  # 6 Hz YOLO + 20 Hz Lane -> giam dinh dong GPU, chong sut ap 5V tren Jetson Nano 5W
+  detect_hz: 6.0
   yolo_stride: 3
   yolo_conf: 0.42
   conf_red: 0.30
   conf_green: 0.65
   yolo_iou: 0.45
 
-  # Toc do khoi diem tren sa ban Smart City (vuot nguong chet ESC ~0.14 de xe chay muot)
-  v_straight: 0.30
-  v_corner: 0.22
-  v_speed_limit: 0.22
-  servo_limit: 1.00
+  # Toc do an toan chong sut ap 5V (vuot nguong chet ESC ~0.14 nhung khong giat dong de-pa)
+  v_straight: 0.26
+  v_corner: 0.20
+  v_speed_limit: 0.20
+  servo_limit: 0.72
 
   # Pure Pursuit BEV (Model 1)
   pp_lookahead_px: 78.0
@@ -41,9 +42,9 @@ smart_city:
   sign_exec_h: 32.0
   vote_window: 5
   vote_min_hits: 2
-  turn_steer_mag: 0.92
-  turn_min_s: 0.75
-  turn_duration_s: 1.55
+  turn_steer_mag: 0.78
+  turn_min_s: 0.80
+  turn_duration_s: 1.65
   right_turn_delay_s: 0.65
   right_wall_delay_s: 0.35
   stop_hold_s: 3.2
