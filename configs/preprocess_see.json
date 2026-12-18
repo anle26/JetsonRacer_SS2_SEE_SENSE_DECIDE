@@ -1,0 +1,22 @@
+{
+  "description": "IMX219 160deg lens shading removal (from metadata.json) + radial fisheye undistortion for JetRacer Smart City SEE (320x240)",
+  "image_size": [320, 240],
+  "shading": {
+    "enabled": true,
+    "radius_mode": "uv_norm",
+    "coeff_r": [0.5716804616436082, 1.0655495232498764, -1.1510539097804782],
+    "coeff_b": [0.12037850519651394, 0.35560726598600906, -0.32269494693156087],
+    "max_gain": 3.0
+  },
+  "undistort": {
+    "enabled": true,
+    "model": "pinhole_radial",
+    "fx": 155.0,
+    "fy": 206.66666666666666,
+    "cx": 160.0,
+    "cy": 120.0,
+    "dist_coeffs": [-0.24, 0.055, 0.0, 0.0, 0.0],
+    "alpha": 0.65,
+    "note": "fx/fy preserve exact 16:9->4:3 capture aspect ratio (1280x720 resized to 320x240). Replace with chessboard calibration if available from Shared Lab."
+  }
+}

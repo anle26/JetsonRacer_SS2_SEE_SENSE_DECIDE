@@ -1,0 +1,49 @@
+# Cau hinh phan cung JetRacer (Jetson Nano / JetPack 4.5.1 / Waveshare PCA9685 0x40)
+# Tach rieng phan cung khoi tham so thuat toan Smart City (configs/smart_city_see.yaml).
+
+camera:
+  width: 320
+  height: 240
+  fps: 30
+  capture_width: 1280
+  capture_height: 720
+  sensor_id: 0
+  flip_method: 0
+  allow_usb_fallback: true
+  usb_index: 0
+  startup_attempts: 15
+  startup_delay_s: 0.10
+  csi_open_attempts: 2
+  csi_retry_delay_s: 0.50
+  runtime_read_retries: 5
+  runtime_retry_delay_s: 0.02
+  lock_exposure: true
+  shading:
+    enabled: true
+    file: configs/shading.yaml
+    max_gain: 3.0
+    apply_at: pipeline
+
+pipeline:
+  proc_width: 320
+  proc_height: 240
+  control_hz: 30
+
+control:
+  driver:
+    implementation: waveshare_single_pca
+    i2c_address: 0x40
+    pwm_frequency:
+    steering_channel: 0
+    throttle_channel: 1
+    command_timeout_s: 0.8
+    steering_gain: -1.00
+    steering_offset: 0.0
+    steering_output_min: -1.00
+    steering_output_max: 1.00
+    throttle_gain: 1.00
+    pulse_width_range: [750, 2250]
+
+logging:
+  dir: logs
+  flush_every: 25

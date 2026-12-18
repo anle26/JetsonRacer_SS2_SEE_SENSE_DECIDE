@@ -1,0 +1,45 @@
+# Python & build cache
+__pycache__/
+*.py[cod]
+*.pyd
+.pytest_cache/
+.ipynb_checkpoints/
+build/
+dist/
+*.egg-info/
+
+# Logs, video & captured snapshots (luu cuc bo / nop BTC, khong push Git)
+logs/
+reports/
+outputs/
+data/
+datasets/
+*.log
+*.avi
+*.mp4
+*.zip
+*.tar.gz
+
+# Model weights & local TensorRT engines
+models/*
+*.pt
+*.pth
+*.onnx
+*.engine
+*.plan
+
+# NGOAI LE: giu lai cac file ONNX nhe (opset=11, ir=6) + engine Lane co san
+# de Jetson Nano chi can `git pull` la co du model chay ngay!
+!models/lane_road_only_fast.onnx
+!models/lane_road_only_fast.engine
+!models/yolov5nu_see_416.onnx
+!models/yolov8n_see_416.onnx
+
+# Virtual envs, IDE & OS junk
+.venv/
+venv/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.tmp

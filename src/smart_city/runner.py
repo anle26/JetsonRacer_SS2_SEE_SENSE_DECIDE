@@ -1,0 +1,534 @@
+# -*- coding: utf-8 -*-
+"""Dong co chay Smart City (30Hz Model 1 Lane + 10Hz Model 2 SEE + CSV Log Muc 8.6e).
+
+Python 3.6 compatible.
+"""
+
+from __future__ import print_function
+
+import csv
+import io
+import os
+import threading
+import time
+
+import cv2
+import numpy as np
+
+from .camera import LatestFrameGrabber, SyncGrabber, build_source, shading_applied_at_source
+from .config import load_config, yaml_safe_dump
+from .controller import DEFAULT_ROI_TOP, SmartCityController
+from .driver import build_driver
+from .lane_model import PROC_H, PROC_W, LaneRoadModel
+from .preprocess import SeeImagePreprocessor
+from .recorder import FrameRecorder
+from .see_model import SEE_COLORS_BGR, SEE_SHORT, SeeYoloModel
+from .sense import LidarState
+from .shading import ShadingCorrector
+from .trt_runtime import SHARED_TRT_GPU_LOCK
+
+
+class _SeeAsyncWorker(object):
+    """Chay Model 2 (YOLO SEE) o luong nen ~10 Hz de vong chinh giu 25-30 FPS."""
+
+    def __init__(self, detector, preprocessor, hz=10.0):
+        self.detector = detector
+        self.preprocessor = preprocessor
+        self.period = 1.0 / max(1.0, float(hz))
+        self._lock = threading.Lock()
+        self._in_frame = None
+        self._in_id = -1
+        self._last_done_id = -1
+        self._dets = []
+        self._clean_bgr = None
+        self._infer_ms = 0.0
+        self._seq = 0
+        self._fps = 0.0
+        self._conf_override = None
+        self._stopped = False
+        self._thread = threading.Thread(target=self._loop)
+        self._thread.daemon = True
+
+    def start(self):
+        self._thread.start()
+        return self
+
+    def submit(self, raw_bgr, frame_id, conf_override=None):
+        with self._lock:
+            self._in_frame = raw_bgr
+            self._in_id = int(frame_id)
+            self._conf_override = conf_override
+
+    def get(self):
+        with self._lock:
+            return (list(self._dets), self._infer_ms, self._seq, self._fps, self._clean_bgr)
+
+    def _loop(self):
+        dts = []
+        last_t = None
+        while not self._stopped:
+            t0 = time.time()
+            with self._lock:
+                frame = self._in_frame
+                fid = self._in_id
+                conf_ov = self._conf_override
+            if frame is not None and fid != self._last_done_id:
+                try:
+                    clean = self.preprocessor.process(frame) if self.preprocessor is not None else frame
+                    dets = self.detector.detect(clean, conf_default=conf_ov)
+                    ims = float(self.detector.last_infer_ms)
+                except Exception:
+                    clean = frame
+                    dets = []
+                    ims = 0.0
+                now = time.time()
+                if last_t is not None and now > last_t:
+                    dts.append(now - last_t)
+                    if len(dts) > 20:
+                        dts.pop(0)
+                last_t = now
+                fps = (len(dts) / sum(dts)) if dts and sum(dts) > 0 else 0.0
+                with self._lock:
+                    self._dets = dets
+                    self._clean_bgr = clean
+                    self._infer_ms = ims
+                    self._seq += 1
+                    self._fps = fps
+                self._last_done_id = fid
+            sleep = self.period - (time.time() - t0)
+            if sleep > 0.0:
+                time.sleep(sleep)
+
+    def stop(self):
+        self._stopped = True
+        if self._thread.is_alive():
+            self._thread.join(timeout=1.5)
+
+
+class SmartCityCsvLogger(object):
+    """Ghi nhat ky van hanh Smart City theo Muc 8.6e The le FA2026."""
+
+    HEADER = (
+        'ts', 'sim_t', 'frame_id', 'lane_ms', 'see_ms', 'see_seq', 'see_fps',
+        'lane_found', 'cte', 'open_l', 'open_f', 'open_r', 'fwd_depth',
+        'fsm_state', 'latched_sign', 'see_dets',
+        'lidar_active', 'lidar_front_m', 'lidar_left_m', 'lidar_right_m',
+        'armed', 'steer', 'throttle', 'sense_event',
+    )
+
+    def __init__(self, log_dir='logs', run_name=None):
+        if not os.path.isdir(log_dir):
+            os.makedirs(log_dir)
+        stem = run_name or ('smartcity_' + time.strftime('%Y%m%d_%H%M%S'))
+        self.path = os.path.join(log_dir, stem + '.csv')
+        self._fh = io.open(self.path, 'w', encoding='utf-8', newline='')
+        self._writer = csv.writer(self._fh)
+        self._writer.writerow(self.HEADER)
+        self._n = 0
+
+    def log(self, row):
+        self._writer.writerow(row)
+        self._n += 1
+        if self._n % 25 == 0:
+            self._fh.flush()
+
+    def close(self):
+        if self._fh is not None:
+            try:
+                self._fh.flush()
+                self._fh.close()
+            except Exception:
+                pass
+            self._fh = None
+
+
+class SmartCityEngine(object):
+    """Engine dieu hanh Dual-Model Smart City doc lap (dung chung cho CLI & Jupyter UI)."""
+
+    def __init__(self, config_path='configs/hardware.yaml',
+                 overrides=('configs/smart_city_see.yaml',),
+                 source_kind='csi', video_path=None, driver_kind='dryrun',
+                 sync_see=False, log_dir='logs', record=False, n_frames=300):
+        self.config_path = config_path
+        self.overrides = list(overrides) if overrides else []
+        self.cfg = load_config(config_path, self.overrides)
+        self.source_kind = source_kind
+        self.video_path = video_path
+        self.driver_kind = driver_kind
+        self.sync_see = bool(sync_see)
+        self.log_dir = log_dir
+        self.record_enabled = bool(record)
+        self.n_frames = int(n_frames)
+
+        self.proc_w = int(self.cfg.get('pipeline.proc_width', PROC_W))
+        self.proc_h = int(self.cfg.get('pipeline.proc_height', PROC_H))
+        self.control_hz = float(self.cfg.get('pipeline.control_hz', 30.0))
+        self.detect_hz = float(self.cfg.get('smart_city.detect_hz', 10.0))
+        self.yolo_stride = max(1, int(self.cfg.get('smart_city.yolo_stride', 3)))
+
+        if shading_applied_at_source(self.cfg):
+            self.lane_shading = ShadingCorrector.disabled()
+        else:
+            self.lane_shading = ShadingCorrector.from_config(self.cfg)
+
+        pre_cfg = self.cfg.get('smart_city.preprocess_config', 'configs/preprocess_see.json')
+        self.see_pre = SeeImagePreprocessor(pre_cfg)
+
+        roi_top = float(self.cfg.get('lane.roi_top', DEFAULT_ROI_TOP))
+        self.lane_model = LaneRoadModel(
+            engine_path=self.cfg.get('lane.engine', 'models/lane_road_only_fast.engine'),
+            onnx_path=self.cfg.get('lane.onnx', 'models/lane_road_only_fast.onnx'),
+            roi_top=roi_top,
+            backend=self.cfg.get('lane.backend', 'auto'),
+            gpu_lock=SHARED_TRT_GPU_LOCK,
+        )
+
+        self.see_model = SeeYoloModel(
+            engine_path=self.cfg.get('smart_city.see_engine', 'models/yolov5nu_see_416.engine'),
+            onnx_path=self.cfg.get('smart_city.see_onnx', 'models/yolov5nu_see_416.onnx'),
+            input_size=int(self.cfg.get('smart_city.see_input_size', 416)),
+            backend=self.cfg.get('smart_city.see_backend', 'auto'),
+            conf_default=float(self.cfg.get('smart_city.yolo_conf', 0.42)),
+            conf_red=float(self.cfg.get('smart_city.conf_red', 0.30)),
+            conf_green=float(self.cfg.get('smart_city.conf_green', 0.65)),
+            iou_thresh=float(self.cfg.get('smart_city.yolo_iou', 0.45)),
+            gpu_lock=SHARED_TRT_GPU_LOCK,
+        )
+
+        ctrl_params = SmartCityController.default_params()
+        sc_block = self.cfg.get('smart_city', {})
+        if isinstance(sc_block, dict):
+            for k in list(ctrl_params.keys()):
+                if k in sc_block:
+                    ctrl_params[k] = float(sc_block[k])
+        warp_src = self.cfg.get('lane.warp_src', None)
+        warp_margin = float(self.cfg.get('lane.warp_dst_margin', 0.32))
+        if warp_src is not None:
+            self.ctrl = SmartCityController(
+                params=ctrl_params, roi_top=roi_top, warp_src=warp_src, warp_margin=warp_margin,
+            )
+        else:
+            self.ctrl = SmartCityController(params=ctrl_params, roi_top=roi_top)
+
+        self.driver = build_driver(driver_kind, self.cfg)
+        self.grabber = None
+        self.see_worker = None
+        self.logger = None
+        self.recorder = None
+
+        self.armed = False
+        self.soft_start_s = 1.0
+        self._arm_t = 0.0
+        self._start_t = time.time()
+        self._last_step_t = None
+        self._step_idx = 0
+        self._last_see_seq = -1
+        self._last_see_dets = []
+        self._last_see_ms = 0.0
+        self._last_see_fps = 0.0
+        self._last_lane_ms = 0.0
+        self._last_clean_bgr = None
+        self._last_raw_bgr = None
+        self._last_road_logits = None
+        self._last_ctrl = None
+        self._fps_dts = []
+        self.yolo_conf = float(self.cfg.get('smart_city.yolo_conf', 0.42))
+
+    def open_camera(self):
+        if self.grabber is not None:
+            return
+        source = build_source(
+            self.cfg, self.source_kind,
+            video_path=self.video_path, n_frames=self.n_frames,
+        )
+        grabber_cls = SyncGrabber if self.source_kind in ('synthetic', 'video') else LatestFrameGrabber
+        self.grabber = grabber_cls(source).start()
+        err = getattr(self.grabber, 'error', None)
+        if err is not None:
+            self.grabber.stop()
+            self.grabber = None
+            raise RuntimeError('Khong mo duoc nguon camera: %s' % err)
+
+        if not self.sync_see:
+            self.see_worker = _SeeAsyncWorker(self.see_model, self.see_pre, hz=self.detect_hz).start()
+
+        self.run_name = 'smartcity_' + time.strftime('%Y%m%d_%H%M%S')
+        self.logger = SmartCityCsvLogger(log_dir=self.log_dir, run_name=self.run_name)
+        if self.record_enabled:
+            vid_path = os.path.join(self.log_dir, self.run_name + '.avi')
+            self.recorder = FrameRecorder(vid_path, fps=self.control_hz)
+        self._start_t = time.time()
+        self._last_step_t = None
+
+    def arm(self):
+        self.ctrl.reset()
+        self.armed = True
+        self._arm_t = time.time()
+
+    def disarm(self):
+        self.armed = False
+        try:
+            self.driver.stop()
+        except Exception:
+            pass
+
+    def emergency_stop(self):
+        self.armed = False
+        try:
+            self.driver.stop()
+        except Exception:
+            pass
+
+    def set_param(self, key, val):
+        if key == 'yolo_conf':
+            self.yolo_conf = float(val)
+        else:
+            self.ctrl.update_params({key: float(val)})
+
+    def save_tuned_config(self, save_path='configs/smart_city_tuned.yaml'):
+        payload = {'smart_city': dict(self.ctrl.params)}
+        payload['smart_city']['yolo_conf'] = round(float(self.yolo_conf), 3)
+        out_dir = os.path.dirname(os.path.abspath(save_path))
+        if out_dir and not os.path.isdir(out_dir):
+            os.makedirs(out_dir)
+        with io.open(save_path, 'w', encoding='utf-8') as fh:
+            fh.write('# Smart City tuned parameters saved on Jetson Nano\n')
+            fh.write(yaml_safe_dump(payload))
+        return save_path
+
+    def save_snapshot(self, out_dir='data/smart_city_snaps'):
+        if self._last_raw_bgr is None:
+            return None
+        if not os.path.isdir(out_dir):
+            os.makedirs(out_dir)
+        ts = time.strftime('%Y%m%d_%H%M%S') + ('_%03d' % (int(time.time() * 1000) % 1000))
+        raw_p = os.path.join(out_dir, 'raw_' + ts + '.jpg')
+        cv2.imwrite(raw_p, self._last_raw_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+        if self._last_clean_bgr is not None:
+            cln_p = os.path.join(out_dir, 'clean_' + ts + '.jpg')
+            cv2.imwrite(cln_p, self._last_clean_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+        return raw_p
+
+    def step_once(self, lidar_state=None):
+        if self.grabber is None:
+            return None
+        frame, frame_id = self.grabber.read()
+        if frame is None:
+            return None
+
+        now = time.time()
+        dt = (now - self._last_step_t) if self._last_step_t is not None else (1.0 / self.control_hz)
+        self._last_step_t = now
+        sim_t = now - self._start_t
+        if dt > 0.0:
+            self._fps_dts.append(dt)
+            if len(self._fps_dts) > 30:
+                self._fps_dts.pop(0)
+
+        if frame.shape[1] != self.proc_w or frame.shape[0] != self.proc_h:
+            raw_bgr = cv2.resize(frame, (self.proc_w, self.proc_h), interpolation=cv2.INTER_AREA)
+        else:
+            raw_bgr = frame
+        self._last_raw_bgr = raw_bgr
+
+        lane_bgr = self.lane_shading.apply(raw_bgr)
+        road_logits = self.lane_model.infer(lane_bgr)
+        self._last_lane_ms = float(self.lane_model.last_infer_ms)
+        self._last_road_logits = road_logits
+
+        ran_yolo = False
+        if self.see_worker is not None:
+            self.see_worker.submit(raw_bgr, frame_id, conf_override=self.yolo_conf)
+            dets, see_ms, see_seq, see_fps, clean_bgr = self.see_worker.get()
+            if see_seq != self._last_see_seq:
+                ran_yolo = True
+                self._last_see_seq = see_seq
+            self._last_see_dets = dets
+            self._last_see_ms = see_ms
+            self._last_see_fps = see_fps
+            if clean_bgr is not None:
+                self._last_clean_bgr = clean_bgr
+        else:
+            if self._step_idx % self.yolo_stride == 0:
+                clean_bgr = self.see_pre.process(raw_bgr)
+                self._last_clean_bgr = clean_bgr
+                self._last_see_dets = self.see_model.detect(clean_bgr, conf_default=self.yolo_conf)
+                self._last_see_ms = float(self.see_model.last_infer_ms)
+                self._last_see_seq += 1
+                self._last_see_fps = 1000.0 / max(1.0, self._last_see_ms)
+                ran_yolo = True
+
+        dark_zone = self.ctrl.sense.is_dark_zone(raw_bgr)
+        ctrl_out = self.ctrl.step(
+            road_logits, self._last_see_dets, dt, sim_t,
+            ran_yolo=ran_yolo, lidar_state=lidar_state, dark_zone=dark_zone,
+        )
+        self._last_ctrl = ctrl_out
+
+        out_steer, out_thr = 0.0, 0.0
+        if self.armed:
+            ramp = min(1.0, max(0.0, (now - self._arm_t) / max(0.05, self.soft_start_s)))
+            out_steer = float(ctrl_out['steer'])
+            out_thr = float(ctrl_out['throttle']) * ramp
+            self.driver.set(out_steer, out_thr)
+        else:
+            self.driver.stop()
+
+        ls = lidar_state if lidar_state is not None else LidarState(active=False)
+        op = ctrl_out['openings']
+        det_str = ';'.join('%s:%.2f:%.0f' % (d['class_name'], d['conf'], d['h']) for d in self._last_see_dets[:4])
+        if self.logger is not None:
+            self.logger.log([
+                round(now, 3), round(sim_t, 3), int(frame_id),
+                round(self._last_lane_ms, 1), round(self._last_see_ms, 1),
+                int(self._last_see_seq), round(self._last_see_fps, 1),
+                1 if ctrl_out['found'] else 0, round(ctrl_out['cte'], 3),
+                round(op['left'], 2), round(op['fwd'], 2), round(op['right'], 2), round(op['fwd_depth'], 1),
+                ctrl_out['mode'], ctrl_out['latched_sign'] or '', det_str,
+                1 if ls.active else 0, round(ls.min_front_m, 2), round(ls.min_left_m, 2), round(ls.min_right_m, 2),
+                1 if self.armed else 0, round(out_steer, 3), round(out_thr, 3), ctrl_out['sense_event'],
+            ])
+
+        if self.recorder is not None:
+            vis = self.render_preview_bgr()
+            if vis is not None:
+                self.recorder.write(vis)
+
+        self._step_idx += 1
+        main_fps = (len(self._fps_dts) / sum(self._fps_dts)) if self._fps_dts and sum(self._fps_dts) > 0 else 0.0
+        return {
+            'frame_id': int(frame_id),
+            'sim_t': round(sim_t, 2),
+            'main_fps': round(main_fps, 1),
+            'lane_ms': round(self._last_lane_ms, 1),
+            'see_ms': round(self._last_see_ms, 1),
+            'see_fps': round(self._last_see_fps, 1),
+            'armed': self.armed,
+            'steer': round(out_steer, 3),
+            'throttle': round(out_thr, 3),
+            'ctrl': ctrl_out,
+            'detections': list(self._last_see_dets),
+        }
+
+    def render_preview_bgr(self):
+        if self._last_raw_bgr is None:
+            return None
+        pw, ph = self.proc_w, self.proc_h
+        roi_y0 = self.ctrl.roi_y0
+
+        base = self._last_clean_bgr if self._last_clean_bgr is not None else self._last_raw_bgr
+        panel1 = base.copy()
+        if self._last_road_logits is not None:
+            r_mask = (self._last_road_logits > 0.0).astype(np.uint8) * 255
+            r_up = cv2.resize(r_mask, (pw, ph - roi_y0), interpolation=cv2.INTER_NEAREST)
+            ov = panel1.copy()
+            ov[roi_y0:][r_up > 0] = (38, 175, 42)
+            panel1 = cv2.addWeighted(ov, 0.42, panel1, 0.58, 0)
+        cv2.line(panel1, (0, roi_y0), (pw, roi_y0), (0, 220, 255), 1)
+        for d in self._last_see_dets:
+            x1, y1, x2, y2 = [int(round(v)) for v in d['bbox']]
+            col = SEE_COLORS_BGR.get(d['class_id'], (0, 255, 255))
+            cv2.rectangle(panel1, (x1, y1), (x2, y2), col, 2)
+            lbl = '%s %.2f (%dpx)' % (SEE_SHORT.get(d['class_id'], d['class_name']), d['conf'], int(round(d['h'])))
+            cv2.putText(panel1, lbl, (max(2, x1), max(14, y1 - 3)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.38, col, 1, cv2.LINE_AA)
+
+        panel2 = np.zeros((ph, pw, 3), dtype=np.uint8)
+        if self.ctrl.debug_road_bev is not None:
+            panel2[self.ctrl.debug_road_bev > 0] = (28, 125, 32)
+        cv2.line(panel2, (pw // 2, 0), (pw // 2, ph), (70, 70, 70), 1)
+        if len(self.ctrl.debug_bev_pts) >= 2:
+            pts = np.array([[int(p[0]), int(p[1])] for p in self.ctrl.debug_bev_pts], np.int32)
+            cv2.polylines(panel2, [pts], False, (0, 220, 255), 2)
+        if self.ctrl.debug_target is not None:
+            cv2.circle(panel2, (int(self.ctrl.debug_target[0]), int(self.ctrl.debug_target[1])),
+                       6, (255, 80, 255), -1)
+
+        c = self._last_ctrl or {'mode': 'IDLE', 'latched_sign': None, 'steer': 0.0, 'throttle': 0.0}
+        op = self.ctrl.debug_open
+        cv2.putText(panel2, 'FSM: %s' % c['mode'], (8, 22),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.48, (80, 240, 255), 1, cv2.LINE_AA)
+        cv2.putText(panel2, 'LATCH: %s' % (c['latched_sign'] or 'NONE'), (8, 42),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.44, (120, 255, 160), 1, cv2.LINE_AA)
+        cv2.putText(panel2, 'OPEN L=%.2f F=%.2f R=%.2f d=%.0f' % (
+            op['left'], op['fwd'], op['right'], op.get('fwd_depth', 0.0)),
+            (8, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (215, 225, 235), 1, cv2.LINE_AA)
+
+        body = np.hstack([panel1, panel2])
+        bar_col = (24, 90, 32) if self.armed else (35, 35, 45)
+        banner = np.full((34, body.shape[1], 3), bar_col, dtype=np.uint8)
+        main_fps = (len(self._fps_dts) / sum(self._fps_dts)) if self._fps_dts and sum(self._fps_dts) > 0 else 0.0
+        txt = '%s | FPS=%.1f | Lane[%s]=%.1fms | SEE[%s]=%.1fms | lai=%+.2f ga=%.2f | obeyed=%d' % (
+            'CHAY THAT' if self.armed else 'DUNG (AN TOAN)',
+            main_fps, self.lane_model.backend, self._last_lane_ms,
+            self.see_model.backend, self._last_see_ms,
+            float(c['steer']), float(c['throttle']), len(self.ctrl.signs_obeyed),
+        )
+        cv2.putText(banner, txt, (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.41, (240, 250, 255), 1, cv2.LINE_AA)
+        return np.vstack([banner, body])
+
+    def run_cli(self, max_seconds=240.0, max_frames=None, auto_arm=True):
+        self.open_camera()
+        if auto_arm:
+            self.arm()
+        t_end = time.time() + float(max_seconds)
+        period = 1.0 / max(1.0, self.control_hz)
+        last_print = 0.0
+        try:
+            while time.time() < t_end:
+                if max_frames is not None and self._step_idx >= int(max_frames):
+                    break
+                t0 = time.time()
+                info = self.step_once()
+                if info is None:
+                    if self.source_kind in ('synthetic', 'video'):
+                        break
+                    time.sleep(0.01)
+                    continue
+                if time.time() - last_print >= 1.0:
+                    last_print = time.time()
+                    print('[SC t=%5.1fs] fps=%4.1f | lane=%4.1fms | see=%4.1fms | mode=%-14s | latch=%-16s | steer=%+.2f thr=%.2f | dets=%d' % (
+                        info['sim_t'], info['main_fps'], info['lane_ms'], info['see_ms'],
+                        info['ctrl']['mode'], str(info['ctrl']['latched_sign']),
+                        info['steer'], info['throttle'], len(info['detections']),
+                    ))
+                slp = period - (time.time() - t0)
+                if slp > 0.0 and self.source_kind != 'synthetic':
+                    time.sleep(slp)
+        except KeyboardInterrupt:
+            print('\n[SC] Nhan Ctrl+C -> dung xe an toan.')
+        finally:
+            self.close()
+
+    def close(self):
+        self.emergency_stop()
+        if self.see_worker is not None:
+            self.see_worker.stop()
+            self.see_worker = None
+        if self.grabber is not None:
+            try:
+                self.grabber.stop()
+            except Exception:
+                pass
+            self.grabber = None
+        if self.recorder is not None:
+            try:
+                self.recorder.close()
+            except Exception:
+                pass
+            self.recorder = None
+        if self.logger is not None:
+            try:
+                self.logger.close()
+            except Exception:
+                pass
+            self.logger = None
+        if self.see_model is not None:
+            self.see_model.close()
+        if self.lane_model is not None:
+            self.lane_model.close()
+        if self.driver is not None:
+            try:
+                self.driver.close()
+            except Exception:
+                pass

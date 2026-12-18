@@ -1,0 +1,28 @@
+{
+  "lidar": {
+    "port": "/dev/ttyUSB0",
+    "baudrate": 115200,
+    "angle_offset_deg": 0.0,
+    "min_range_m": 0.12,
+    "max_range_m": 4.0,
+    "front_cone_deg": [-35.0, 35.0],
+    "left_cone_deg": [35.0, 105.0],
+    "right_cone_deg": [-105.0, -35.0],
+    "stop_dist_m": 0.32,
+    "avoid_dist_m": 0.75,
+    "corridor_wall_target_m": 0.30
+  },
+  "dark_zone": {
+    "mean_luma_thresh": 45.0,
+    "hysteresis_frames": 5,
+    "fallback_mode": "lidar_corridor_centering",
+    "max_throttle": 0.16
+  },
+  "low_obstacle_camera": {
+    "enabled": true,
+    "roi_bev_y_range": [120, 225],
+    "min_hole_area_px": 450,
+    "confirm_frames": 3,
+    "ignore_crosswalk": true
+  }
+}

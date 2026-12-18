@@ -1,0 +1,24 @@
+{
+  "vehicle_ackermann": {
+    "wheelbase_m": 0.165,
+    "track_width_m": 0.135,
+    "length_m": 0.25,
+    "width_m": 0.16,
+    "max_steer_deg": 35.0
+  },
+  "conflict_resolution": {
+    "lidar_branch_blocked_m": 0.55,
+    "lidar_blocked_min_pts": 6,
+    "confirm_conflict_s": 0.4,
+    "safety_pause_s": 1.0,
+    "fallback_priority": ["straight", "opposite_turn", "u_turn"]
+  },
+  "parking": {
+    "min_hold_stop_s": 3.5,
+    "max_center_error_m": 0.10,
+    "max_heading_error_deg": 15.0,
+    "max_maneuvers": 3,
+    "approach_throttle": 0.13,
+    "reverse_throttle": -0.14
+  }
+}

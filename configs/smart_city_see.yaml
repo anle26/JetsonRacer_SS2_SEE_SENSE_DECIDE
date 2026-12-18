@@ -1,0 +1,57 @@
+# Cau hinh Vong Chung ket Smart City (SEE - SENSE - DECIDE)
+#   Model 1 (30 Hz): models/lane_road_only_fast.engine (bam mat duong BEV)
+#   Model 2 (10 Hz): models/yolov5nu_see_416.engine    (10 lop bien bao & den)
+
+lane:
+  backend: auto
+  engine: models/lane_road_only_fast.engine
+  onnx: models/lane_road_only_fast.onnx
+  roi_top: 0.34
+  warp_src: [[0.00, 0.92], [1.00, 0.92], [0.66, 0.42], [0.33, 0.42]]
+  warp_dst_margin: 0.32
+
+smart_city:
+  see_engine: models/yolov5nu_see_416.engine
+  see_onnx: models/yolov5nu_see_416.onnx
+  see_backend: auto
+  see_input_size: 416
+  preprocess_config: configs/preprocess_see.json
+  detect_hz: 10.0
+  yolo_stride: 3
+  yolo_conf: 0.42
+  conf_red: 0.30
+  conf_green: 0.65
+  yolo_iou: 0.45
+
+  # Toc do khoi diem an toan khi moi dat xe len sa ban Smart City
+  v_straight: 0.24
+  v_corner: 0.14
+  v_speed_limit: 0.15
+  servo_limit: 1.00
+
+  # Pure Pursuit BEV (Model 1)
+  pp_lookahead_px: 78.0
+  pp_gain: 1.15
+  half_lane_px: 80.0
+  car_length_px: 74.0
+  wheel_deg_at_limit: 38.0
+
+  # FSM 10 lop SEE & cua 90 do (chinh nhanh bang slider trong 5 phut chuan bi)
+  sign_latch_h: 16.0
+  sign_exec_h: 32.0
+  vote_window: 5
+  vote_min_hits: 2
+  turn_steer_mag: 0.92
+  turn_min_s: 0.75
+  turn_duration_s: 1.55
+  right_turn_delay_s: 0.65
+  right_wall_delay_s: 0.35
+  stop_hold_s: 3.2
+  stop_cooldown_s: 6.0
+  speed_limit_duration_s: 8.0
+  red_clear_s: 1.2
+
+  # Hook cho Bai 2 (SENSE) & Bai 3 (DECIDE)
+  lidar_stop_dist_m: 0.32
+  lidar_avoid_dist_m: 0.72
+  lidar_branch_blocked_m: 0.55

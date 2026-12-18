@@ -1,0 +1,646 @@
+# -*- coding: utf-8 -*-
+"""Bo dieu khien trung tam Smart City (SEE + SENSE + DECIDE).
+
+Ket hop:
+  - Model 1 (`LaneRoadModel`): BEV mat duong -> Pure Pursuit + giu thang qua nga tu
+    + do mo 3 nhanh (left / fwd / right / fwd_depth).
+  - Model 2 (`SeeYoloModel`): Temporal Voting + Latch + Pre-Latch sau cua + 10 lop SEE.
+  - SENSE (`SenseObstacleFilter`): phanh/ne LiDAR + bam hanh lang vung thieu sang.
+  - DECIDE (`DecideConflictArbitrator`): phat hien xung dot bien bao <-> lan bi chan.
+
+Python 3.6 compatible.
+"""
+
+from __future__ import print_function
+
+from collections import Counter, deque
+import math
+
+import cv2
+import numpy as np
+
+from .decide import DecideConflictArbitrator
+from .lane_model import PROC_H, PROC_W, SEG_H, SEG_W, build_warp
+from .sense import SenseObstacleFilter
+
+DEFAULT_ROI_TOP = 0.34
+DEFAULT_WARP_SRC = [[0.00, 0.92], [1.00, 0.92], [0.66, 0.42], [0.33, 0.42]]
+DEFAULT_WARP_MARGIN = 0.32
+
+
+class SmartCityController(object):
+    """Bo dieu khien hop nhat Smart City cho Jetson Nano."""
+
+    def __init__(self, params=None, roi_top=DEFAULT_ROI_TOP,
+                 warp_src=DEFAULT_WARP_SRC, warp_margin=DEFAULT_WARP_MARGIN):
+        self.params = self.default_params()
+        if params:
+            self.params.update(params)
+
+        self.roi_y0 = int(round(PROC_H * float(roi_top)))
+        M_bev = build_warp(PROC_W, PROC_H, warp_src, float(warp_margin))
+        roi_h = float(PROC_H - self.roi_y0)
+        S_seg = np.array(
+            [[float(PROC_W) / float(SEG_W), 0.0, 0.0],
+             [0.0, roi_h / float(SEG_H), float(self.roi_y0)],
+             [0.0, 0.0, 1.0]],
+            dtype=np.float64,
+        )
+        self.M_seg = M_bev.dot(S_seg)
+        self.bev_visible = cv2.warpPerspective(
+            np.ones((SEG_H, SEG_W), dtype=np.uint8),
+            self.M_seg, (PROC_W, PROC_H), flags=cv2.INTER_NEAREST,
+        ) > 0
+
+        self.sense = SenseObstacleFilter(
+            stop_dist_m=float(self.params['lidar_stop_dist_m']),
+            avoid_dist_m=float(self.params['lidar_avoid_dist_m']),
+        )
+        self.decide = DecideConflictArbitrator(
+            branch_blocked_m=float(self.params['lidar_branch_blocked_m']),
+            safety_pause_s=1.0,
+        )
+        self.reset()
+
+    @staticmethod
+    def default_params():
+        return {
+            'v_straight': 0.24,
+            'v_corner': 0.14,
+            'v_speed_limit': 0.15,
+            'servo_limit': 1.00,
+            'car_length_px': 74.0,
+            'wheel_deg_at_limit': 38.0,
+            'pp_lookahead_px': 78.0,
+            'pp_gain': 1.15,
+            'half_lane_px': 80.0,
+            'scale_x': 104.0 / 158.0,
+            'scale_y': 104.0 / 115.0,
+            'cam_near_offset': 18.0,
+            'sign_latch_h': 16.0,
+            'sign_exec_h': 32.0,
+            'vote_window': 5,
+            'vote_min_hits': 2,
+            'turn_steer_mag': 0.92,
+            'turn_min_s': 0.75,
+            'turn_duration_s': 1.55,
+            'right_turn_delay_s': 0.65,
+            'right_wall_delay_s': 0.35,
+            'stop_hold_s': 3.2,
+            'stop_cooldown_s': 6.0,
+            'speed_limit_duration_s': 8.0,
+            'red_clear_s': 1.2,
+            'lidar_stop_dist_m': 0.32,
+            'lidar_avoid_dist_m': 0.72,
+            'lidar_branch_blocked_m': 0.55,
+        }
+
+    def update_params(self, updates):
+        if not updates:
+            return
+        for k, v in updates.items():
+            if k in self.params:
+                self.params[k] = float(v)
+        self.sense.stop_dist_m = float(self.params['lidar_stop_dist_m'])
+        self.sense.avoid_dist_m = float(self.params['lidar_avoid_dist_m'])
+        self.decide.branch_blocked_m = float(self.params['lidar_branch_blocked_m'])
+
+    def reset(self):
+        self._prev_steer = 0.0
+        self._throttle = 0.0
+        self.fsm_state = 'LANE_FOLLOW'
+        self.latched_sign = None
+        self.latched_max_h = 0.0
+        self.latched_missing_t = 0.0
+        self.latched_seen_t = 0.0
+        self.turn_dir = 0
+        self.turn_elapsed_s = 0.0
+        self.turn_cooldown_s = 0.0
+        self.stop_elapsed_s = 0.0
+        self.stop_cooldown_s = 0.0
+        self.red_missing_t = 0.0
+        self.speed_limit_rem_s = 0.0
+        self.ped_slow_rem_s = 0.0
+        self.conflict_elapsed_s = 0.0
+        self.conflict_alt_dir = 0
+        self.sign_votes = deque(maxlen=max(3, int(self.params.get('vote_window', 5))))
+        self.event_log = []
+        self.signs_obeyed = []
+        self.debug_road_bev = None
+        self.debug_bev_pts = []
+        self.debug_target = None
+        self.debug_open = {'left': 0.0, 'fwd': 0.0, 'right': 0.0, 'fwd_depth': 0.0}
+
+    def _log(self, sim_t, msg):
+        self.event_log.append({'t': round(float(sim_t), 2), 'msg': str(msg)})
+        if len(self.event_log) > 60:
+            self.event_log = self.event_log[-60:]
+
+    def _extract_ego_road(self, road_bev):
+        k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+        closed = cv2.morphologyEx(road_bev, cv2.MORPH_CLOSE, k_close)
+        n_cc, lbl, _, _ = cv2.connectedComponentsWithStats(closed, connectivity=8)
+        if n_cc <= 1:
+            return None
+        half = PROC_W // 2
+        near = lbl[PROC_H - 40:PROC_H, half - 44:half + 44].ravel()
+        near = near[near > 0]
+        if len(near) >= 40:
+            cid = int(np.bincount(near).argmax())
+        else:
+            wide = lbl[PROC_H - 72:PROC_H, :]
+            cnt = np.bincount(wide.ravel())
+            cnt[0] = 0
+            if cnt.max() < 80:
+                return None
+            cid = int(cnt.argmax())
+        ego = (lbl == cid).astype(np.uint8)
+        cnts = cv2.findContours(ego, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[-2]
+        if cnts:
+            cv2.drawContours(ego, cnts, -1, 1, cv2.FILLED)
+        return ego
+
+    def _measure_bev_openings(self, ego_road):
+        if ego_road is None:
+            return {'left': 0.0, 'fwd': 0.0, 'right': 0.0, 'fwd_depth': 0.0}
+        half = PROC_W // 2
+        col_mid = ego_road[:, half - 18:half + 18].mean(axis=1) > 0.45
+        fwd_depth = 0.0
+        for y in range(PROC_H - 1, -1, -1):
+            if col_mid[y]:
+                fwd_depth = float(PROC_H - y)
+            elif fwd_depth > 15.0:
+                break
+        band_l = ego_road[60:215, 10:98]
+        vis_l = self.bev_visible[60:215, 10:98]
+        band_r = ego_road[60:215, PROC_W - 98:PROC_W - 10]
+        vis_r = self.bev_visible[60:215, PROC_W - 98:PROC_W - 10]
+        band_f = ego_road[15:115, half - 45:half + 45]
+        vis_f = self.bev_visible[15:115, half - 45:half + 45]
+        return {
+            'left': float(np.sum((band_l > 0) & vis_l)) / max(1.0, float(np.sum(vis_l))),
+            'fwd': float(np.sum((band_f > 0) & vis_f)) / max(1.0, float(np.sum(vis_f))),
+            'right': float(np.sum((band_r > 0) & vis_r)) / max(1.0, float(np.sum(vis_r))),
+            'fwd_depth': fwd_depth,
+        }
+
+    def _trace_lane_path(self, ego_road, half_lane_px=80.0, force_straight=False):
+        work = ego_road.copy()
+        if force_straight:
+            margin_x = int(max(55, PROC_W * 0.5 - half_lane_px * 1.08))
+            work[:, :margin_x] = 0
+            work[:, PROC_W - margin_x:] = 0
+
+        outside = self.bev_visible & (work == 0)
+        if np.count_nonzero(outside) < 20:
+            return [(PROC_W * 0.5, float(PROC_H - 4 - k * 10)) for k in range(18)], None
+
+        dist = cv2.distanceTransform((~outside).astype(np.uint8), cv2.DIST_L2, 5)
+        dist_in = np.where(work > 0, dist, -1.0)
+        half = PROC_W * 0.5
+        y_start = PROC_H - 12
+        row_xs = np.flatnonzero(work[y_start, :] > 0)
+        if len(row_xs) == 0:
+            ys_all, xs_all = np.nonzero(work)
+            if len(ys_all) == 0:
+                return [], dist
+            idx = int(np.argmin((xs_all - half) ** 2 + (ys_all - PROC_H) ** 2))
+            cur_x, cur_y = float(xs_all[idx]), float(ys_all[idx])
+        else:
+            vals = dist_in[y_start, row_xs]
+            if vals.max() > half_lane_px + 6.0:
+                score = np.abs(vals - half_lane_px) + 0.20 * np.abs(row_xs - half)
+                cur_x = float(row_xs[int(np.argmin(score))])
+            else:
+                cur_x = float(row_xs[int(np.argmax(vals))])
+            cur_y = float(y_start)
+
+        path = [(cur_x, cur_y)]
+        heading = -math.pi * 0.5
+        ds = 10.0
+        rel_angles = np.linspace(-1.30, 1.30, 27)
+        for _ in range(22):
+            best_sc, best_pt, best_ang = -1e9, None, heading
+            for da in rel_angles:
+                ang = heading + da
+                nx = cur_x + ds * math.cos(ang)
+                ny = cur_y + ds * math.sin(ang)
+                ix, iy = int(round(nx)), int(round(ny))
+                if ix < 4 or ix >= PROC_W - 4 or iy < 4 or iy >= PROC_H - 4:
+                    continue
+                if work[iy, ix] == 0:
+                    continue
+                d_wall = float(dist[iy, ix])
+                c_sc = d_wall if d_wall <= half_lane_px else (half_lane_px - 0.85 * (d_wall - half_lane_px))
+                center_pen = 0.08 * abs(nx - half) if force_straight else 0.0
+                sc = c_sc - 14.0 * (da * da) - center_pen - (35.0 if ny > cur_y + 2.0 else 0.0)
+                if sc > best_sc:
+                    best_sc, best_pt, best_ang = sc, (nx, ny), ang
+            if best_pt is None:
+                break
+            heading = 0.35 * heading + 0.65 * best_ang
+            cur_x, cur_y = best_pt
+            path.append((cur_x, cur_y))
+            if cur_y <= 16.0:
+                break
+        return path, dist
+
+    def _start_turn(self, turn_dir, sign_name, sim_t, openings, lidar_state, reason=None):
+        want = 'left' if turn_dir < 0 else 'right'
+        if self.decide.is_blocked(want, lidar_state):
+            self.conflict_alt_dir = self.decide.choose_fallback(turn_dir, openings, lidar_state)
+            self.fsm_state = 'CONFLICT_PAUSE'
+            self.conflict_elapsed_s = 0.0
+            self._log(sim_t, 'DECIDE XUNG DOT: %s bi chan -> tam dung an toan!' % want.upper())
+            self.latched_sign = None
+            self.sign_votes.clear()
+            return
+
+        self.fsm_state = 'TURN_LEFT' if turn_dir < 0 else 'TURN_RIGHT'
+        self.turn_dir = int(turn_dir)
+        self.turn_elapsed_s = 0.0
+        self.signs_obeyed.append({'t': round(float(sim_t), 2), 'sign': sign_name, 'action': self.fsm_state})
+        self._log(sim_t, reason or ('Thuc thi %s theo %s' % (self.fsm_state, sign_name)))
+        self.latched_sign = None
+        self.latched_max_h = 0.0
+        self.latched_missing_t = 0.0
+        self.sign_votes.clear()
+
+    def _update_sign_fsm(self, yolo_dets, openings, dt, sim_t, ran_yolo, lidar_state):
+        if self.turn_cooldown_s > 0.0:
+            self.turn_cooldown_s = max(0.0, self.turn_cooldown_s - dt)
+        if self.stop_cooldown_s > 0.0:
+            self.stop_cooldown_s = max(0.0, self.stop_cooldown_s - dt)
+        if self.speed_limit_rem_s > 0.0:
+            self.speed_limit_rem_s = max(0.0, self.speed_limit_rem_s - dt)
+        if self.ped_slow_rem_s > 0.0:
+            self.ped_slow_rem_s = max(0.0, self.ped_slow_rem_s - dt)
+
+        latch_h = float(self.params['sign_latch_h'])
+        exec_h = float(self.params['sign_exec_h'])
+        min_hits = int(self.params.get('vote_min_hits', 2))
+
+        red_dets = [d for d in (yolo_dets or []) if d['class_name'] == 'tl_red']
+        green_dets = [d for d in (yolo_dets or []) if d['class_name'] == 'tl_green']
+        if self.fsm_state == 'WAIT_RED':
+            if green_dets:
+                self.fsm_state = 'LANE_FOLLOW'
+                self.red_missing_t = 0.0
+                self._log(sim_t, 'Den XANH -> tiep tuc chay')
+            elif red_dets:
+                self.red_missing_t = 0.0
+            else:
+                self.red_missing_t += dt
+                if self.red_missing_t >= float(self.params['red_clear_s']):
+                    self.fsm_state = 'LANE_FOLLOW'
+                    self.red_missing_t = 0.0
+                    self._log(sim_t, 'Het den do -> tiep tuc chay')
+            return
+
+        if red_dets and self.fsm_state == 'LANE_FOLLOW':
+            self.fsm_state = 'WAIT_RED'
+            self.red_missing_t = 0.0
+            self.signs_obeyed.append({'t': round(float(sim_t), 2), 'sign': 'tl_red', 'action': 'STOP_RED'})
+            self._log(sim_t, 'Phat hien DEN DO -> DUNG AN TOAN!')
+            return
+
+        primary = None
+        if yolo_dets:
+            big = [d for d in yolo_dets if d['h'] >= latch_h and d['class_name'] != 'tl_green']
+            if big:
+                primary = max(big, key=lambda d: d['h'])
+
+        if ran_yolo:
+            self.sign_votes.append(primary['class_name'] if primary else None)
+
+        latched_now = None
+        if self.latched_sign is not None and yolo_dets:
+            same = [d for d in yolo_dets if d['class_name'] == self.latched_sign]
+            if same:
+                latched_now = max(same, key=lambda d: d['h'])
+
+        if self.fsm_state in ('TURN_LEFT', 'TURN_RIGHT'):
+            if self.turn_elapsed_s >= float(self.params['turn_duration_s']) * 0.45:
+                if self.latched_sign is None:
+                    cnt = Counter(v for v in self.sign_votes if v is not None)
+                    if cnt:
+                        winner, hits = cnt.most_common(1)[0]
+                        if hits >= min_hits:
+                            self.latched_sign = winner
+                            self.latched_max_h = primary['h'] if (primary and primary['class_name'] == winner) else latch_h
+                            self.latched_missing_t = 0.0
+                            self.latched_seen_t = 0.0
+                            self._log(sim_t, 'Pre-latch sau cua: %s (h=%.0fpx)' % (winner, self.latched_max_h))
+                else:
+                    if latched_now is not None:
+                        self.latched_max_h = max(self.latched_max_h, latched_now['h'])
+                        self.latched_missing_t = 0.0
+                    else:
+                        self.latched_missing_t += dt
+            return
+
+        if self.fsm_state != 'LANE_FOLLOW':
+            return
+
+        if self.turn_cooldown_s <= 0.0:
+            cnt = Counter(v for v in self.sign_votes if v is not None)
+            if cnt:
+                winner, hits = cnt.most_common(1)[0]
+                if hits >= min_hits and winner != self.latched_sign:
+                    if winner == 'sign_stop' and self.stop_cooldown_s > 0.0:
+                        pass
+                    else:
+                        can_override = (
+                            self.latched_sign is None
+                            or (self.latched_sign == 'sign_go_straight' and latched_now is None)
+                            or (primary is not None and primary['class_name'] == winner
+                                and primary['h'] >= self.latched_max_h * 0.9)
+                        )
+                        if can_override:
+                            if (self.latched_sign == 'sign_go_straight'
+                                    and self.latched_max_h >= exec_h * 0.80
+                                    and self.latched_missing_t >= 0.15):
+                                self.signs_obeyed.append({
+                                    't': round(float(sim_t), 2),
+                                    'sign': 'sign_go_straight',
+                                    'action': 'GO_STRAIGHT',
+                                })
+                                self._log(sim_t, 'Hoan thanh di thang qua sign_go_straight')
+                            self.latched_sign = winner
+                            self.latched_max_h = primary['h'] if (primary and primary['class_name'] == winner) else latch_h
+                            self.latched_missing_t = 0.0
+                            self.latched_seen_t = 0.0
+                            self._log(sim_t, 'Khoa bien: %s (h=%.0fpx)' % (winner, self.latched_max_h))
+
+        if self.latched_sign is None:
+            return
+
+        self.latched_seen_t += dt
+        if latched_now is not None:
+            self.latched_max_h = max(self.latched_max_h, latched_now['h'])
+            self.latched_missing_t = 0.0
+        else:
+            self.latched_missing_t += dt
+
+        ls = self.latched_sign
+        if ls == 'sign_stop':
+            if self.latched_max_h >= exec_h * 0.85 or self.latched_missing_t >= 0.15:
+                self.fsm_state = 'STOP_HOLD'
+                self.stop_elapsed_s = 0.0
+                self.signs_obeyed.append({'t': round(float(sim_t), 2), 'sign': ls, 'action': 'STOP_3S'})
+                self._log(sim_t, 'Thuc thi DUNG bien STOP (%.1fs)' % float(self.params['stop_hold_s']))
+                self.latched_sign = None
+                self.sign_votes.clear()
+
+        elif ls == 'sign_speed_limit':
+            self.speed_limit_rem_s = float(self.params['speed_limit_duration_s'])
+            self.signs_obeyed.append({'t': round(float(sim_t), 2), 'sign': ls, 'action': 'SPEED_CAP'})
+            self._log(sim_t, 'Gioi han toc do %.2f trong %.0fs' % (
+                float(self.params['v_speed_limit']), self.speed_limit_rem_s))
+            self.latched_sign = None
+            self.sign_votes.clear()
+
+        elif ls in ('sign_pedestrian', 'tl_yellow'):
+            self.ped_slow_rem_s = 3.5
+            self.signs_obeyed.append({'t': round(float(sim_t), 2), 'sign': ls, 'action': 'SLOW_CAUTIOUS'})
+            self._log(sim_t, 'Giam toc than trong theo %s' % ls)
+            self.latched_sign = None
+            self.sign_votes.clear()
+
+        elif ls == 'sign_go_straight':
+            if self.latched_max_h >= exec_h * 0.80 and self.latched_missing_t >= 0.55:
+                self.signs_obeyed.append({'t': round(float(sim_t), 2), 'sign': ls, 'action': 'GO_STRAIGHT'})
+                self._log(sim_t, 'Hoan thanh di thang qua sign_go_straight')
+                self.latched_sign = None
+                self.sign_votes.clear()
+            elif self.latched_missing_t >= 1.8:
+                self.latched_sign = None
+
+        elif ls == 'sign_turn_left':
+            close_enough = self.latched_max_h >= exec_h
+            wall_ahead = openings['fwd_depth'] < 150.0 and openings['left'] > 0.28
+            passed_sign = close_enough and (
+                self.latched_missing_t >= 0.08
+                or (latched_now is not None and latched_now['h'] >= exec_h * 1.25)
+            )
+            if (close_enough and wall_ahead) or passed_sign or (
+                    self.latched_max_h >= 24.0 and openings['fwd_depth'] < 125.0):
+                self._start_turn(-1, ls, sim_t, openings, lidar_state)
+
+        elif ls == 'sign_turn_right':
+            wall_d = float(self.params['right_wall_delay_s'])
+            corn_d = float(self.params['right_turn_delay_s'])
+            wall_turn = (self.latched_max_h >= 24.0 and self.latched_missing_t >= wall_d
+                         and openings['fwd_depth'] < 115.0)
+            corner_turn = (self.latched_max_h >= max(exec_h, 28.0) and self.latched_missing_t >= corn_d)
+            if wall_turn or corner_turn:
+                self._start_turn(+1, ls, sim_t, openings, lidar_state)
+
+        elif ls == 'sign_no_entry':
+            if self.latched_max_h >= 16.0:
+                if openings['left'] > 0.22 and openings['left'] > openings['right'] + 0.08:
+                    self._start_turn(-1, ls, sim_t, openings, lidar_state,
+                                     reason='NO_ENTRY -> nhanh TRAI mo (BEV)')
+                elif openings['right'] > 0.22 and openings['right'] > openings['left'] + 0.08:
+                    self._start_turn(+1, ls, sim_t, openings, lidar_state,
+                                     reason='NO_ENTRY -> nhanh PHAI mo (BEV)')
+                elif self.latched_max_h >= exec_h * 1.10:
+                    d = -1 if openings['left'] >= openings['right'] else +1
+                    self._start_turn(d, ls, sim_t, openings, lidar_state,
+                                     reason='NO_ENTRY -> tranh duong cam')
+
+    def step(self, road_logits, yolo_dets, dt, sim_t, ran_yolo=True,
+             lidar_state=None, dark_zone=False):
+        dt = max(1e-3, min(0.2, float(dt)))
+        if road_logits is not None:
+            road_bev = cv2.warpPerspective(
+                (road_logits > 0.0).astype(np.uint8), self.M_seg,
+                (PROC_W, PROC_H), flags=cv2.INTER_NEAREST,
+            )
+            ego_road = self._extract_ego_road(road_bev)
+        else:
+            ego_road = None
+        self.debug_road_bev = ego_road
+        openings = self._measure_bev_openings(ego_road)
+        self.debug_open = openings
+
+        self._update_sign_fsm(yolo_dets, openings, dt, sim_t, ran_yolo, lidar_state)
+
+        v_straight = float(self.params['v_straight'])
+        v_corner = float(self.params['v_corner'])
+        if self.speed_limit_rem_s > 0.0:
+            v_straight = min(v_straight, float(self.params['v_speed_limit']))
+        if self.ped_slow_rem_s > 0.0:
+            v_straight = min(v_straight, v_corner)
+        steer_lim = float(self.params['servo_limit'])
+
+        if self.fsm_state == 'STOP_HOLD':
+            self.stop_elapsed_s += dt
+            if self.stop_elapsed_s >= float(self.params['stop_hold_s']):
+                self.fsm_state = 'LANE_FOLLOW'
+                self.stop_cooldown_s = float(self.params['stop_cooldown_s'])
+                self._log(sim_t, 'Hoan tat dung STOP -> chay tiep')
+            self._throttle = 0.0
+            self.debug_bev_pts, self.debug_target = [], None
+            return {
+                'found': ego_road is not None, 'cte': 0.0, 'steer': 0.0, 'throttle': 0.0,
+                'mode': 'STOP_HOLD', 'latched_sign': self.latched_sign,
+                'openings': openings, 'sense_event': '',
+            }
+
+        if self.fsm_state == 'WAIT_RED':
+            self._throttle = 0.0
+            self.debug_bev_pts, self.debug_target = [], None
+            return {
+                'found': ego_road is not None, 'cte': 0.0, 'steer': 0.0, 'throttle': 0.0,
+                'mode': 'WAIT_RED', 'latched_sign': 'tl_red',
+                'openings': openings, 'sense_event': '',
+            }
+
+        if self.fsm_state == 'CONFLICT_PAUSE':
+            self.conflict_elapsed_s += dt
+            if self.conflict_elapsed_s >= self.decide.safety_pause_s:
+                if self.conflict_alt_dir != 0:
+                    self.fsm_state = 'TURN_LEFT' if self.conflict_alt_dir < 0 else 'TURN_RIGHT'
+                    self.turn_dir = self.conflict_alt_dir
+                    self.turn_elapsed_s = 0.0
+                    self._log(sim_t, 'DECIDE chon nhanh thay the: %s' % self.fsm_state)
+                else:
+                    self.fsm_state = 'LANE_FOLLOW'
+                    self._log(sim_t, 'DECIDE chon DI THANG tranh nhanh bi chan')
+            self._throttle = 0.0
+            return {
+                'found': ego_road is not None, 'cte': 0.0, 'steer': 0.0, 'throttle': 0.0,
+                'mode': 'CONFLICT_PAUSE', 'latched_sign': None,
+                'openings': openings, 'sense_event': 'DECIDE_CONFLICT',
+            }
+
+        if self.fsm_state in ('TURN_LEFT', 'TURN_RIGHT'):
+            self.turn_elapsed_s += dt
+            t_min = float(self.params['turn_min_s'])
+            t_max = float(self.params['turn_duration_s'])
+            aligned_ahead = (
+                self.turn_elapsed_s >= t_min
+                and openings['fwd_depth'] >= 165.0
+                and openings['fwd'] >= 0.58
+            )
+            if self.turn_elapsed_s >= t_max or aligned_ahead:
+                self._log(sim_t, 'Hoan tat %s (%.2fs) -> bam lan' % (self.fsm_state, self.turn_elapsed_s))
+                self.fsm_state = 'LANE_FOLLOW'
+                self.turn_dir = 0
+                self.turn_cooldown_s = 0.0 if self.latched_sign is not None else 0.20
+                if self.latched_sign is None:
+                    self.sign_votes.clear()
+            else:
+                turn_mag = float(self.params['turn_steer_mag'])
+                steer = float(np.clip(self.turn_dir * turn_mag, -steer_lim, steer_lim))
+                steer = 0.78 * steer + 0.22 * self._prev_steer
+                self._prev_steer = steer
+                target_v = max(0.11, v_corner)
+                self._throttle += max(-3.0 * dt, min(1.4 * dt, target_v - self._throttle))
+                steer, thr, sev = self.sense.filter_command(steer, self._throttle, lidar_state, dark_zone=dark_zone)
+                self.debug_bev_pts, self.debug_target = [], None
+                return {
+                    'found': ego_road is not None, 'cte': 0.0, 'steer': steer, 'throttle': thr,
+                    'mode': self.fsm_state, 'latched_sign': self.latched_sign,
+                    'openings': openings, 'sense_event': sev,
+                }
+
+        if ego_road is None:
+            steer = float(np.clip(self._prev_steer * 0.85, -steer_lim, steer_lim))
+            self._throttle = max(0.0, self._throttle - 2.5 * dt)
+            steer, thr, sev = self.sense.filter_command(steer, self._throttle, lidar_state, dark_zone=dark_zone)
+            self.debug_bev_pts, self.debug_target = [], None
+            return {
+                'found': False, 'cte': 0.0, 'steer': steer, 'throttle': thr,
+                'mode': 'MAT_DUONG', 'latched_sign': self.latched_sign,
+                'openings': openings, 'sense_event': sev,
+            }
+
+        at_junction = (openings['left'] > 0.38 or openings['right'] > 0.38) and openings['fwd_depth'] > 130.0
+        force_straight = (
+            self.latched_sign in ('sign_go_straight', 'sign_turn_right', 'sign_no_entry')
+            or at_junction
+        )
+        half_lane_px = float(self.params['half_lane_px'])
+        path, dist = self._trace_lane_path(ego_road, half_lane_px=half_lane_px, force_straight=force_straight)
+        self.debug_bev_pts = path
+
+        if len(path) < 2:
+            ys, xs = np.nonzero(ego_road)
+            cx = float(np.median(xs))
+            cte = float(np.clip((cx - PROC_W * 0.5) / (PROC_W * 0.5), -1.0, 1.0))
+            steer = float(np.clip(cte * 1.0, -steer_lim, steer_lim))
+            self._prev_steer = steer
+            self._throttle = v_corner
+            steer, thr, sev = self.sense.filter_command(steer, self._throttle, lidar_state, dark_zone=dark_zone)
+            self.debug_target = (cx, float(np.median(ys)))
+            return {
+                'found': True, 'cte': cte, 'steer': steer, 'throttle': thr,
+                'mode': 'LANE_FOLLOW', 'latched_sign': self.latched_sign,
+                'openings': openings, 'sense_event': sev,
+            }
+
+        pts = np.array(path, dtype=np.float64)
+        seg_d = np.hypot(np.diff(pts[:, 0]), np.diff(pts[:, 1]))
+        cum_s = np.concatenate([[0.0], np.cumsum(seg_d)])
+        total_s = float(cum_s[-1])
+
+        ld_px = float(self.params['pp_lookahead_px'])
+        pp_gain = float(self.params['pp_gain'])
+        wheel_rad = math.radians(float(self.params['wheel_deg_at_limit']))
+        sx = float(self.params['scale_x'])
+        sy = float(self.params['scale_y'])
+
+        far_idx = min(len(pts) - 1, int(np.searchsorted(cum_s, min(total_s, max(ld_px * 1.5, 140.0)))))
+        far_angle = math.atan2(pts[far_idx, 0] - PROC_W * 0.5, max(12.0, (PROC_H + 18.0) - pts[far_idx, 1]))
+        curv_proxy = float(np.clip(far_angle / 0.85, -1.0, 1.0))
+
+        eff_ld = max(48.0, min(total_s, ld_px * (1.0 - 0.25 * min(1.0, abs(curv_proxy)))))
+        t_idx = min(len(pts) - 1, int(np.searchsorted(cum_s, eff_ld)))
+        tx, ty = float(pts[t_idx, 0]), float(pts[t_idx, 1])
+        self.debug_target = (tx, ty)
+
+        cam_off_bev = float(self.params['cam_near_offset']) / max(1e-6, sy)
+        dx_m = (tx - PROC_W * 0.5) * sx
+        dy_m = ((PROC_H + cam_off_bev) - ty) * sy
+        dist_m = max(12.0, math.hypot(dx_m, dy_m))
+        alpha = math.atan2(dx_m, dy_m)
+        wb_m = float(self.params['car_length_px']) * 0.62
+        delta = math.atan2(2.0 * wb_m * math.sin(alpha), dist_m) * pp_gain
+
+        if dist is not None:
+            outside = self.bev_visible & (ego_road == 0)
+            left_out = outside[PROC_H - 42:PROC_H - 6, :PROC_W // 2]
+            right_out = outside[PROC_H - 42:PROC_H - 6, PROC_W // 2:]
+            has_l, has_r = left_out.any(axis=1), right_out.any(axis=1)
+            d_l = float(np.median(left_out[has_l, ::-1].argmax(axis=1) + 1)) if has_l.any() else 999.0
+            d_r = float(np.median(right_out[has_r].argmax(axis=1) + 1)) if has_r.any() else 999.0
+            margin = 52.0
+            if d_r < margin and d_r + 6.0 < d_l:
+                delta -= 0.42 * ((margin - d_r) / margin) * wheel_rad
+            elif d_l < margin and d_l + 6.0 < d_r:
+                delta += 0.42 * ((margin - d_l) / margin) * wheel_rad
+
+        u_norm = float(np.clip(delta / max(0.15, wheel_rad), -1.0, 1.0))
+        steer = float(np.clip(u_norm * steer_lim, -steer_lim, steer_lim))
+        steer = 0.72 * steer + 0.28 * self._prev_steer
+        self._prev_steer = steer
+
+        approaching_action = self.latched_sign in ('sign_turn_left', 'sign_turn_right', 'sign_no_entry', 'sign_stop')
+        corner_intensity = max(abs(curv_proxy), abs(u_norm), 0.65 if approaching_action else 0.0)
+        target_v = v_straight - (v_straight - v_corner) * min(1.0, corner_intensity * 1.25)
+        target_v = max(v_corner, min(v_straight, target_v))
+        rate = 1.4 if target_v > self._throttle else 3.0
+        self._throttle += max(-rate * dt, min(rate * dt, target_v - self._throttle))
+
+        steer, thr, sev = self.sense.filter_command(steer, self._throttle, lidar_state, dark_zone=dark_zone)
+        cte = float(np.clip((pts[0, 0] - PROC_W * 0.5) / (PROC_W * 0.5), -1.0, 1.0))
+        mode = 'STRAIGHT_LOCK' if self.latched_sign == 'sign_go_straight' else (
+            'ARM_' + self.latched_sign.replace('sign_', '').upper() if self.latched_sign else 'LANE_FOLLOW'
+        )
+        return {
+            'found': True, 'cte': cte, 'steer': steer, 'throttle': thr,
+            'mode': mode, 'latched_sign': self.latched_sign,
+            'openings': openings, 'sense_event': sev,
+        }
