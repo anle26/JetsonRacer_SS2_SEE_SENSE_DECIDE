@@ -103,69 +103,85 @@ def test_fsm_see_sense_decide():
     o = ctrl.step(road_str, [], 0.033, 1.6, lidar_state=st_dark, dark_zone=True)
     assert o['sense_event'] == 'LIDAR_DARK_CORRIDOR' and o['steer'] > 0.0
 
-    # 4. Pass-sign straight delay: sees sign_turn_right -> stays straight while visible ->
-    #    after sign exits frame -> DELAY_TURN_RIGHT for right_turn_delay_s -> THEN TURN_RIGHT!
+    # 4. Pass-sign straight delay: NEVER turns early even when sign is huge (h=65px) or flickers 1 frame!
+    #    Only enters DELAY_TURN_RIGHT after sign is truly gone (>= 0.22s), runs FULL right_turn_delay_s,
+    #    and runs FULL turn_duration_s (>90 deg, never cut short by aligned_ahead!).
     ctrl.reset()
-    ctrl.update_params({'right_turn_delay_s': 0.50, 'sign_exec_h': 26.0})
-    tr = [{'class_id': 3, 'class_name': 'sign_turn_right', 'conf': 0.9, 'h': 32.0}]
-    ctrl.step(road_str, tr, 0.1, 2.0, ran_yolo=True)
-    o = ctrl.step(road_str, tr, 0.1, 2.1, ran_yolo=True)
-    assert o['mode'] == 'ARM_TURN_RIGHT', 'Should NOT turn while sign still visible: %s' % o['mode']
-    # Sign leaves frame -> enters DELAY_TURN_RIGHT (keeps driving straight!)
+    ctrl.update_params({'right_turn_delay_s': 0.50, 'sign_exec_h': 26.0, 'turn_duration_s': 0.60})
+    tr_big = [{'class_id': 3, 'class_name': 'sign_turn_right', 'conf': 0.9, 'h': 65.0, 'cx': 275.0}]
+    ctrl.step(road_str, tr_big, 0.1, 2.0, ran_yolo=True)
+    o = ctrl.step(road_str, tr_big, 0.1, 2.1, ran_yolo=True)
+    assert o['mode'] == 'ARM_TURN_RIGHT', 'Huge visible sign (h=65px) must NOT turn early: %s' % o['mode']
+    # 1-frame flicker (0.10s < 0.22s) then sign still visible -> MUST stay ARM_TURN_RIGHT!
     o = ctrl.step(road_str, [], 0.1, 2.2, ran_yolo=True)
+    assert o['mode'] == 'ARM_TURN_RIGHT', 'Brief 0.1s flicker must NOT trigger delay early: %s' % o['mode']
+    o = ctrl.step(road_str, tr_big, 0.1, 2.3, ran_yolo=True)
+    assert o['mode'] == 'ARM_TURN_RIGHT'
+    # Sign truly exits frame (>= 0.22s missing) -> enters DELAY_TURN_RIGHT (delay_elapsed_s starts at 0.12s)
+    ctrl.step(road_str, [], 0.12, 2.42, ran_yolo=True)
+    o = ctrl.step(road_str, [], 0.12, 2.54, ran_yolo=True)
     assert o['mode'] == 'DELAY_TURN_RIGHT' and abs(o['steer']) < 0.4
-    for k in range(3):
-        o = ctrl.step(road_str, [], 0.1, 2.3 + k * 0.1, ran_yolo=True)
-    assert o['mode'] == 'DELAY_TURN_RIGHT'
-    # After 0.50s delay elapses -> executes TURN_RIGHT!
-    o = ctrl.step(road_str, [], 0.1, 2.6, ran_yolo=True)
+    # If sign reappears while in DELAY_TURN_RIGHT -> holds timer at 0.0 (car hasn't passed sign yet!)
+    o = ctrl.step(road_str, tr_big, 0.1, 2.64, ran_yolo=True)
+    assert o['mode'] == 'DELAY_TURN_RIGHT' and ctrl.delay_elapsed_s == 0.0
+    # Now sign gone -> must stay in DELAY_TURN_RIGHT for FULL 0.50s (4 x 0.1s = 0.4s < 0.5s)
+    for k in range(4):
+        o = ctrl.step(road_str, [], 0.1, 2.74 + k * 0.1, ran_yolo=True)
+        assert o['mode'] == 'DELAY_TURN_RIGHT', 'Delay aborted early at step %d: %s' % (k, o['mode'])
+    # Next 0.12s -> 0.52s >= 0.50s -> executes TURN_RIGHT for FULL turn_duration_s (0.60s)!
+    o = ctrl.step(road_str, [], 0.12, 3.16, ran_yolo=True)
     assert o['mode'] == 'TURN_RIGHT' and o['steer'] > 0.5
+    for k in range(4):
+        o = ctrl.step(road_str, [], 0.1, 3.26 + k * 0.1, ran_yolo=True)
+        assert o['mode'] == 'TURN_RIGHT', 'Turn must NOT cut short before full duration: %s' % o['mode']
 
-    # 5. DECIDE conflict: sign_turn_left (passed) vs LiDAR left blocked -> CONFLICT_PAUSE
+    # 5. DECIDE conflict: sign_turn_left (truly passed) vs LiDAR left blocked -> CONFLICT_PAUSE
     ctrl.reset()
     ctrl.update_params({'left_turn_delay_s': 0.0})
-    tl = [{'class_id': 2, 'class_name': 'sign_turn_left', 'conf': 0.9, 'h': 42.0}]
+    tl = [{'class_id': 2, 'class_name': 'sign_turn_left', 'conf': 0.9, 'h': 42.0, 'cx': 270.0}]
     blk_l = LidarState(active=True, min_front_m=2.0, min_left_m=0.30, min_right_m=2.0)
-    ctrl.step(road_tl, tl, 0.05, 3.0, ran_yolo=True, lidar_state=blk_l)
-    ctrl.step(road_tl, tl, 0.05, 3.05, ran_yolo=True, lidar_state=blk_l)
-    o = ctrl.step(road_tl, [], 0.06, 3.11, ran_yolo=True, lidar_state=blk_l)
+    ctrl.step(road_tl, tl, 0.05, 4.0, ran_yolo=True, lidar_state=blk_l)
+    ctrl.step(road_tl, tl, 0.05, 4.05, ran_yolo=True, lidar_state=blk_l)
+    ctrl.step(road_tl, [], 0.12, 4.17, ran_yolo=True, lidar_state=blk_l)
+    o = ctrl.step(road_tl, [], 0.12, 4.29, ran_yolo=True, lidar_state=blk_l)
     assert o['mode'] == 'CONFLICT_PAUSE' and o['throttle'] == 0.0
 
     # 6. SEE STOP sign -> STOP_HOLD
     ctrl.reset()
     sd = [{'class_id': 0, 'class_name': 'sign_stop', 'conf': 0.9, 'h': 36.0}]
-    ctrl.step(road_str, sd, 0.033, 4.0, ran_yolo=True)
-    o = ctrl.step(road_str, sd, 0.033, 4.1, ran_yolo=True)
+    ctrl.step(road_str, sd, 0.033, 5.0, ran_yolo=True)
+    o = ctrl.step(road_str, sd, 0.033, 5.1, ran_yolo=True)
     assert o['mode'] == 'STOP_HOLD' and o['throttle'] == 0.0
 
-    # 7. Loc bien BEN PHAI + uu tien bien gan (tranh NO_ENTRY nho o xa) + tra thang sau cua
+    # 7. Loc bien BEN PHAI + uu tien bien gan (tranh NO_ENTRY nho o xa) + tra thang sau cua >90 deg
     ctrl.reset()
-    ctrl.update_params({'sign_min_x_frac': 0.50, 'left_turn_delay_s': 0.30, 'turn_duration_s': 0.60, 'turn_min_s': 0.45})
+    ctrl.update_params({'sign_min_x_frac': 0.50, 'left_turn_delay_s': 0.30, 'turn_duration_s': 0.60})
     # Bien o ben TRAI (cx=80 < 160) PHAI bi bo qua!
     left_side = [{'class_id': 2, 'class_name': 'sign_turn_left', 'conf': 0.95, 'h': 45.0, 'cx': 80.0}]
-    ctrl.step(road_str, left_side, 0.1, 5.0, ran_yolo=True)
-    o = ctrl.step(road_str, left_side, 0.1, 5.1, ran_yolo=True)
+    ctrl.step(road_str, left_side, 0.1, 6.0, ran_yolo=True)
+    o = ctrl.step(road_str, left_side, 0.1, 6.1, ran_yolo=True)
     assert o['mode'] == 'LANE_FOLLOW' and o['latched_sign'] is None, 'Left-side sign must be ignored!'
 
     # Bien sign_turn_left GAN ben PHAI (cx=275, h=48) + NO_ENTRY NHO o xa (cx=205, h=20)
-    # -> PHAI chon sign_turn_left, di qua -> DELAY_TURN_LEFT -> TURN_LEFT -> tra thang!
+    # -> PHAI chon sign_turn_left, di qua han (>=0.22s) -> DELAY_TURN_LEFT -> TURN_LEFT du 0.6s -> tra thang!
     mixed = [
         {'class_id': 5, 'class_name': 'sign_no_entry', 'conf': 0.65, 'h': 20.0, 'cx': 205.0},
         {'class_id': 2, 'class_name': 'sign_turn_left', 'conf': 0.88, 'h': 48.0, 'cx': 275.0},
     ]
-    ctrl.step(road_str, mixed, 0.1, 5.2, ran_yolo=True)
-    o = ctrl.step(road_str, mixed, 0.1, 5.3, ran_yolo=True)
+    ctrl.step(road_str, mixed, 0.1, 6.2, ran_yolo=True)
+    o = ctrl.step(road_str, mixed, 0.1, 6.3, ran_yolo=True)
     assert o['mode'] == 'ARM_TURN_LEFT' and o['latched_sign'] == 'sign_turn_left'
-    # Di qua bien -> DELAY_TURN_LEFT
-    o = ctrl.step(road_str, [], 0.1, 5.4, ran_yolo=True)
+    # Di qua han bien (>= 0.22s mat khoi khung hinh) -> DELAY_TURN_LEFT
+    ctrl.step(road_str, [], 0.12, 6.42, ran_yolo=True)
+    o = ctrl.step(road_str, [], 0.12, 6.54, ran_yolo=True)
     assert o['mode'] == 'DELAY_TURN_LEFT'
     # Het delay 0.30s -> TURN_LEFT
     for k in range(3):
-        o = ctrl.step(road_str, [], 0.1, 5.5 + k * 0.1, ran_yolo=True)
+        o = ctrl.step(road_str, [], 0.11, 6.65 + k * 0.11, ran_yolo=True)
     assert o['mode'] == 'TURN_LEFT' and o['steer'] < -0.5
-    # Het thoi gian cua 0.60s -> thoat cua, bat post_turn_align_rem_s > 0
+    # Het DU thoi gian cua 0.60s -> thoat cua, bat post_turn_align_rem_s > 0
     for k in range(7):
-        o = ctrl.step(road_str, [], 0.1, 5.8 + k * 0.1, ran_yolo=True)
+        o = ctrl.step(road_str, [], 0.1, 7.0 + k * 0.1, ran_yolo=True)
     assert o['mode'] == 'LANE_FOLLOW' and ctrl.post_turn_align_rem_s > 0.0
     print('[OK] test_fsm_see_sense_decide')
 
