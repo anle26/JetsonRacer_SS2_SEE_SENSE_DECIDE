@@ -155,7 +155,7 @@ def test_fsm_see_sense_decide():
 
     # 7. Loc bien BEN PHAI + uu tien bien gan (tranh NO_ENTRY nho o xa) + tra thang sau cua >90 deg
     ctrl.reset()
-    ctrl.update_params({'sign_min_x_frac': 0.50, 'left_turn_delay_s': 0.30, 'turn_duration_s': 0.60})
+    ctrl.update_params({'sign_min_x_frac': 0.50, 'left_turn_delay_s': 0.30, 'turn_duration_s': 0.60, 'post_turn_reverse_s': 0.0})
     # Bien o ben TRAI (cx=80 < 160) PHAI bi bo qua!
     left_side = [{'class_id': 2, 'class_name': 'sign_turn_left', 'conf': 0.95, 'h': 45.0, 'cx': 80.0}]
     ctrl.step(road_str, left_side, 0.1, 6.0, ran_yolo=True)
@@ -241,6 +241,29 @@ def test_fsm_see_sense_decide():
     ctrl.step(road_tight_l, [], 0.12, 12.22, ran_yolo=True)
     o = ctrl.step(road_tight_l, [], 0.12, 12.34, ran_yolo=True)
     assert o['mode'] == 'TURN_RIGHT' and o['steer'] > 0.5, 'BEV guard must skip swing-out near left border: %s' % o['mode']
+
+    # 12. Tu dong LUI QUET BIEN sau khi cua (POST_TURN_REVERSE):
+    # 12a. Khong thay bien -> Phanh (<0) -> Neutral (0) -> Lui (<0) -> Dung quet (0) -> LANE_FOLLOW!
+    ctrl.reset()
+    ctrl.update_params({'left_turn_delay_s': 0.0, 'turn_duration_s': 0.40, 'post_turn_reverse_s': 0.40, 'post_turn_scan_s': 0.20})
+    tl2 = [{'class_id': 2, 'class_name': 'sign_turn_left', 'conf': 0.9, 'h': 40.0, 'cx': 270.0}]
+    ctrl.step(road_str, tl2, 0.1, 13.0, ran_yolo=True)
+    ctrl.step(road_str, tl2, 0.1, 13.1, ran_yolo=True)
+    ctrl.step(road_str, [], 0.12, 13.22, ran_yolo=True)
+    ctrl.step(road_str, [], 0.12, 13.34, ran_yolo=True)  # starts TURN_LEFT (turn_elapsed=0.12)
+    for k in range(3):
+        o = ctrl.step(road_str, [], 0.10, 13.44 + k * 0.1, ran_yolo=True)
+    # Turn finished (0.42s >= 0.40s) with no latched sign -> MUST enter POST_TURN_REVERSE (brake pulse < 0)!
+    assert o['mode'] == 'POST_TURN_REVERSE' and o['throttle'] < 0.0 and o['steer'] == 0.0
+    o = ctrl.step(road_str, [], 0.10, 13.74, ran_yolo=True)  # 0.20s -> neutral pulse (0.0)
+    assert o['mode'] == 'POST_TURN_REVERSE' and o['throttle'] == 0.0
+    o = ctrl.step(road_str, [], 0.15, 13.89, ran_yolo=True)  # 0.35s -> reverse (<0.0)
+    assert o['mode'] == 'POST_TURN_REVERSE' and o['throttle'] < -0.15
+    # 12b. Trong luc lui quet, YOLO phat hien bien sign_turn_right -> khoa ngay & thoat som chay tien!
+    tr_found = [{'class_id': 3, 'class_name': 'sign_turn_right', 'conf': 0.88, 'h': 32.0, 'cx': 265.0}]
+    ctrl.step(road_str, tr_found, 0.10, 13.99, ran_yolo=True)
+    o = ctrl.step(road_str, tr_found, 0.10, 14.09, ran_yolo=True)
+    assert o['mode'] == 'ARM_TURN_RIGHT' and o['latched_sign'] == 'sign_turn_right'
     print('[OK] test_fsm_see_sense_decide')
 
 

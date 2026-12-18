@@ -406,10 +406,17 @@ class SmartCityEngine(object):
             max_dt_up = max(0.03, 0.60 * dt)
             max_dt_dn = max(0.08, 3.0 * dt)
             self._sent_steer += max(-max_ds, min(max_ds, tgt_steer - self._sent_steer))
-            if tgt_thr >= self._sent_thr:
-                self._sent_thr += min(max_dt_up, tgt_thr - self._sent_thr)
+            if cur_mode == 'POST_TURN_REVERSE':
+                # Chuoi Phanh -> Neutral -> Lui -> Dung can dut khoat cho ESC 2 nhip nhung khong vuot +-0.24
+                step_t = max(0.16, 4.0 * dt)
+            elif abs(tgt_thr) <= abs(self._sent_thr) and (tgt_thr * self._sent_thr >= 0.0):
+                # Giam ga ve 0 (du dang tien hay dang lui) -> dung dut khoat!
+                step_t = max_dt_dn
+            elif tgt_thr < 0.0:
+                step_t = max(0.05, 1.20 * dt)
             else:
-                self._sent_thr += max(-max_dt_dn, tgt_thr - self._sent_thr)
+                step_t = max_dt_up
+            self._sent_thr += max(-step_t, min(step_t, tgt_thr - self._sent_thr))
             out_steer = float(self._sent_steer)
             out_thr = float(self._sent_thr)
             self.driver.set(out_steer, out_thr)
@@ -518,6 +525,9 @@ class SmartCityEngine(object):
             mode_txt = '%s (%.1f/%.1fs)' % (mode_txt.replace('DELAY_TURN_', 'DI_THANG_'), self.ctrl.delay_elapsed_s, self.ctrl.delay_target_s)
         elif mode_txt == 'SWING_OUT_RIGHT':
             mode_txt = 'MO_CUA_PHAI (%.2f/%.2fs)' % (self.ctrl.swing_elapsed_s, self.ctrl.swing_target_s)
+        elif mode_txt == 'POST_TURN_REVERSE':
+            tot_r = 0.28 + self.ctrl.reverse_target_s + float(self.ctrl.params.get('post_turn_scan_s', 0.25))
+            mode_txt = 'LUI_QUET_BIEN (%.1f/%.1fs)' % (self.ctrl.reverse_elapsed_s, tot_r)
         elif mode_txt in ('TURN_LEFT', 'TURN_RIGHT'):
             mode_txt = '%s (%.1f/%.1fs)' % (mode_txt, self.ctrl.turn_elapsed_s, float(self.ctrl.params['turn_duration_s']))
         cv2.putText(panel2, 'FSM: %s' % mode_txt, (8, 22),

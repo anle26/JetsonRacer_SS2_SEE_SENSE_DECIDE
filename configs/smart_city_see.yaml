@@ -53,6 +53,10 @@ smart_city:
   right_turn_delay_s: 1.00
   right_swing_out_s: 0.35
   right_swing_steer: 0.42
+  # Sau khi cua xong, neu chua thay bien -> tu dong lui thang ngan + dung quet bien (0 = tat)
+  post_turn_reverse_s: 0.55
+  v_reverse: 0.24
+  post_turn_scan_s: 0.25
   post_turn_align_s: 1.15
   # BEV tu doan cua khi phia truoc cut & khong co bien (uu tien nhanh mo rong hon, 0 = tat)
   bev_auto_turn_depth: 130.0

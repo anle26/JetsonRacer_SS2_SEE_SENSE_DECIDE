@@ -20,6 +20,7 @@ SLIDER_SPECS = (
     ('right_turn_delay_s', 'DI THANG THEM re PHAI (s)', 0.00, 3.50, 0.05),
     ('right_swing_out_s', 'MO CUA re phai (s)', 0.00, 0.80, 0.05),
     ('turn_duration_s', 'THOI GIAN cua (>90 deg) (s)', 0.80, 4.50, 0.05),
+    ('post_turn_reverse_s', 'LUI QUET BIEN sau cua (s)', 0.00, 1.50, 0.05),
     ('bev_auto_turn_depth', 'BEV TU CUA khi cut (px)', 0.0, 180.0, 5.0),
     ('turn_steer_mag', 'BIEN DO lai khi re', 0.60, 1.00, 0.02),
     ('sign_min_x_frac', 'VUNG BIEN BEN PHAI (x>=)', 0.30, 0.80, 0.02),
@@ -57,7 +58,7 @@ class SmartCityUI(object):
         w = self._widgets
         self.img_widget = w.Image(format='jpeg', width=640, height=280)
         self.status_html = w.HTML(
-            value='<b>SmartCity UI v2.7 (Swing-Out Right + BEV Auto-Corner + >90deg Turn)</b> | Chua mo camera | Driver: <code>%s</code> | Lane: <code>%s</code> | SEE: <code>%s</code>'
+            value='<b>SmartCity UI v2.8 (Reverse-Scan + Swing-Out + BEV Auto-Corner)</b> | Chua mo camera | Driver: <code>%s</code> | Lane: <code>%s</code> | SEE: <code>%s</code>'
             % (self.engine.driver_kind, self.engine.lane_model.backend, self.engine.see_model.backend)
         )
         self.log_box = w.HTML(value='<pre style="font-size:11px;max-height:110px;overflow:auto;">San sang...</pre>')

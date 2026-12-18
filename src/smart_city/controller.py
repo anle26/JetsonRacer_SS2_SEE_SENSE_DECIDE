@@ -89,6 +89,9 @@ class SmartCityController(object):
             'right_turn_delay_s': 1.00,
             'right_swing_out_s': 0.35,   # Mo cua trai nhe truoc khi be PHAI (co khoa mep BEV, 0 = tat)
             'right_swing_steer': 0.42,   # Do danh lai trai khi mo cua phai
+            'post_turn_reverse_s': 0.55, # Sau khi cua xong, neu chua thay bien -> lui thang quet bien (0 = tat)
+            'v_reverse': 0.24,           # Ga lui em tranh sut ap (tuong thich ca ESC 2 nhip phanh-lui)
+            'post_turn_scan_s': 0.25,    # Dung em sau khi lui de YOLO quet 2-3 frame ro net
             'post_turn_align_s': 1.15,
             'bev_auto_turn_depth': 130.0,  # BEV tu doan cua khi phia truoc cut & khong co bien (0 = tat)
             'stop_hold_s': 3.2,
@@ -138,6 +141,8 @@ class SmartCityController(object):
         self.swing_sign = None
         self.swing_elapsed_s = 0.0
         self.swing_target_s = 0.0
+        self.reverse_elapsed_s = 0.0
+        self.reverse_target_s = 0.0
         self.stop_elapsed_s = 0.0
         self.stop_cooldown_s = 0.0
         self.red_missing_t = 0.0
@@ -460,6 +465,20 @@ class SmartCityController(object):
                         self.latched_missing_t = 0.0
                     else:
                         self.latched_missing_t += dt
+            return
+
+        if self.fsm_state == 'POST_TURN_REVERSE':
+            # Dang lui/dung quet sau cua: cho phep vote & khoa ngay bien ben PHAI (chua thuc thi cho toi khi chay tien!)
+            if self.latched_sign is None:
+                cnt = Counter(v for v in self.sign_votes if v is not None)
+                if cnt:
+                    winner, hits = cnt.most_common(1)[0]
+                    if hits >= min_hits:
+                        self.latched_sign = winner
+                        self.latched_max_h = primary['h'] if (primary and primary['class_name'] == winner) else latch_h
+                        self.latched_missing_t = 0.0
+                        self.latched_seen_t = 0.0
+                        self._log(sim_t, 'Lui quet BAT DUOC bien: %s (h=%.0fpx)!' % (winner, self.latched_max_h))
             return
 
         if self.fsm_state != 'LANE_FOLLOW':
@@ -785,17 +804,26 @@ class SmartCityController(object):
             # Luon quay DU 100% `turn_duration_s` (khong ngat som theo aligned_ahead!)
             # de xe cua tron >90 deg vao cua gat, quet camera thay bien bao ke tiep, roi moi tra thang!
             if self.turn_elapsed_s >= t_max:
-                self._log(sim_t, 'Hoan tat %s (%.2fs/%.2fs) -> tra thang & bam lan' % (
-                    self.fsm_state, self.turn_elapsed_s, t_max))
                 self.last_turn_dir = self.turn_dir
-                self.fsm_state = 'LANE_FOLLOW'
                 self.turn_dir = 0
-                # Tra lai ve 0 ngay lap tuc va bat pha can thang tam lan sau cua >90 deg!
                 self._prev_steer = 0.0
-                self.post_turn_align_rem_s = float(self.params.get('post_turn_align_s', 1.15))
-                self.turn_cooldown_s = 0.0 if self.latched_sign is not None else 0.35
-                if self.latched_sign is None:
+                rev_s = float(self.params.get('post_turn_reverse_s', 0.55))
+                if self.latched_sign is None and rev_s > 0.02:
+                    # Chua thay bien nao sau khi cua -> tu dong LUI THANG ngan de mo rong tam nhin & quet bien!
+                    self._log(sim_t, 'Hoan tat %s -> chua thay bien, tu dong LUI %.2fs quet bien!' % (
+                        self.fsm_state, rev_s))
+                    self.fsm_state = 'POST_TURN_REVERSE'
+                    self.reverse_elapsed_s = 0.0
+                    self.reverse_target_s = rev_s
                     self.sign_votes.clear()
+                else:
+                    self._log(sim_t, 'Hoan tat %s (%.2fs/%.2fs) -> tra thang & bam lan' % (
+                        self.fsm_state, self.turn_elapsed_s, t_max))
+                    self.fsm_state = 'LANE_FOLLOW'
+                    self.post_turn_align_rem_s = float(self.params.get('post_turn_align_s', 1.15))
+                    self.turn_cooldown_s = 0.0 if self.latched_sign is not None else 0.35
+                    if self.latched_sign is None:
+                        self.sign_votes.clear()
             else:
                 # Giu het goc lai cua de om tron cua >90 do tren sa ban that!
                 turn_mag = float(self.params['turn_steer_mag'])
@@ -809,6 +837,50 @@ class SmartCityController(object):
                     'found': ego_road is not None, 'cte': 0.0, 'steer': steer, 'throttle': thr,
                     'mode': self.fsm_state, 'latched_sign': self.latched_sign,
                     'openings': openings, 'sense_event': sev,
+                }
+
+        # ---- PHA LUI THANG QUET BIEN SAU KHI CUA GAT (POST_TURN_REVERSE) ----
+        # Chuoi 4 nhip chuan cho ca ESC 1 nhip lan ESC 2 nhip (Phanh -> Neutral -> Lui -> Dung quet):
+        #   0.00..0.14s : phanh nhe (-0.18) de dung da tien & kich ESC 2 nhip
+        #   0.14..0.28s : neutral (0.0) de nha phanh -> san sang lui, tranh giat dong 5V
+        #   0.28..0.28+rev_s : lui thang (steer=0, ga=-v_reverse) keo camera lui lai 15-30cm
+        #   sau do +scan_s   : dung em (ga=0) cho YOLO quet 2-3 frame sac net
+        # Neu BAT DUOC bien giua chung (sau pha phanh/neutral) -> thoat som chay tien ngay!
+        if self.fsm_state == 'POST_TURN_REVERSE':
+            self.reverse_elapsed_s += dt
+            t_brake = 0.14
+            t_neut = 0.28
+            t_rev_end = t_neut + self.reverse_target_s
+            t_total = t_rev_end + float(self.params.get('post_turn_scan_s', 0.25))
+            found_sign_early = (self.latched_sign is not None and self.reverse_elapsed_s >= t_neut)
+            if self.reverse_elapsed_s >= t_total or found_sign_early:
+                if found_sign_early:
+                    self._log(sim_t, 'Thay %s khi lui -> dung lui, chay tien thuc thi!' % self.latched_sign)
+                else:
+                    self._log(sim_t, 'Hoan tat lui quet bien -> chay tien bam lan')
+                self.fsm_state = 'LANE_FOLLOW'
+                self._prev_steer = 0.0
+                self._throttle = 0.0
+                self.post_turn_align_rem_s = float(self.params.get('post_turn_align_s', 1.15))
+                self.turn_cooldown_s = 0.0 if self.latched_sign is not None else 0.45
+                if self.latched_sign is None:
+                    self.sign_votes.clear()
+            else:
+                if self.reverse_elapsed_s < t_brake:
+                    rev_thr = -0.18
+                elif self.reverse_elapsed_s < t_neut:
+                    rev_thr = 0.0
+                elif self.reverse_elapsed_s < t_rev_end:
+                    rev_thr = -abs(float(self.params.get('v_reverse', 0.24)))
+                else:
+                    rev_thr = 0.0
+                self._prev_steer = 0.0
+                self._throttle = rev_thr
+                self.debug_bev_pts, self.debug_target = [], None
+                return {
+                    'found': ego_road is not None, 'cte': 0.0, 'steer': 0.0, 'throttle': rev_thr,
+                    'mode': 'POST_TURN_REVERSE', 'latched_sign': self.latched_sign,
+                    'openings': openings, 'sense_event': '',
                 }
 
         if ego_road is None:
