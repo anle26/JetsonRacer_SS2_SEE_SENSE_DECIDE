@@ -485,7 +485,9 @@ class SmartCityEngine(object):
         c = self._last_ctrl or {'mode': 'IDLE', 'latched_sign': None, 'steer': 0.0, 'throttle': 0.0}
         op = self.ctrl.debug_open
         mode_txt = c['mode']
-        if mode_txt in ('TURN_LEFT', 'TURN_RIGHT'):
+        if mode_txt in ('DELAY_TURN_LEFT', 'DELAY_TURN_RIGHT'):
+            mode_txt = '%s (%.1f/%.1fs)' % (mode_txt.replace('DELAY_TURN_', 'DI_THANG_'), self.ctrl.delay_elapsed_s, self.ctrl.delay_target_s)
+        elif mode_txt in ('TURN_LEFT', 'TURN_RIGHT'):
             mode_txt = '%s (%.1f/%.1fs)' % (mode_txt, self.ctrl.turn_elapsed_s, float(self.ctrl.params['turn_duration_s']))
         cv2.putText(panel2, 'FSM: %s' % mode_txt, (8, 22),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.48, (80, 240, 255), 1, cv2.LINE_AA)

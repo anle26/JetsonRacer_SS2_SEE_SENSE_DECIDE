@@ -37,16 +37,19 @@ smart_city:
   car_length_px: 74.0
   wheel_deg_at_limit: 38.0
 
-  # FSM 10 lop SEE & cua 90 do (kich hoat som hon o h>=22px + cua du 90 do ~2.2s)
+  # FSM 10 lop SEE & cua 90 do:
+  #   1) Khoa bien -> giu THANG cho toi khi di ngang qua bien (h >= 26px roi thoat khoi khung)
+  #   2) Di thang them `left_turn_delay_s` / `right_turn_delay_s` giay o toc do deu `v_corner`
+  #   3) Sau do moi be het lai cua 90 do trong `turn_duration_s` giay!
   sign_latch_h: 14.0
-  sign_exec_h: 22.0
+  sign_exec_h: 26.0
   vote_window: 5
   vote_min_hits: 2
   turn_steer_mag: 0.95
   turn_min_s: 1.45
   turn_duration_s: 2.20
-  right_turn_delay_s: 0.25
-  right_wall_delay_s: 0.15
+  left_turn_delay_s: 0.50
+  right_turn_delay_s: 0.70
   stop_hold_s: 3.2
   stop_cooldown_s: 6.0
   speed_limit_duration_s: 8.0

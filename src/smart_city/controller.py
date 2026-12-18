@@ -78,14 +78,14 @@ class SmartCityController(object):
             'scale_y': 104.0 / 115.0,
             'cam_near_offset': 18.0,
             'sign_latch_h': 14.0,
-            'sign_exec_h': 22.0,
+            'sign_exec_h': 26.0,
             'vote_window': 5,
             'vote_min_hits': 2,
             'turn_steer_mag': 0.95,
             'turn_min_s': 1.45,
             'turn_duration_s': 2.20,
-            'right_turn_delay_s': 0.25,
-            'right_wall_delay_s': 0.15,
+            'left_turn_delay_s': 0.50,
+            'right_turn_delay_s': 0.70,
             'stop_hold_s': 3.2,
             'stop_cooldown_s': 6.0,
             'speed_limit_duration_s': 8.0,
@@ -116,6 +116,10 @@ class SmartCityController(object):
         self.turn_dir = 0
         self.turn_elapsed_s = 0.0
         self.turn_cooldown_s = 0.0
+        self.delay_dir = 0
+        self.delay_sign = None
+        self.delay_elapsed_s = 0.0
+        self.delay_target_s = 0.0
         self.stop_elapsed_s = 0.0
         self.stop_cooldown_s = 0.0
         self.red_missing_t = 0.0
@@ -245,6 +249,23 @@ class SmartCityController(object):
                 break
         return path, dist
 
+    def _start_turn_delay(self, turn_dir, sign_name, delay_s, sim_t, openings, lidar_state):
+        """Chuyen sang pha DI THANG THEM `delay_s` giay sau khi da di qua bien, roi moi be lai re."""
+        d = max(0.0, float(delay_s))
+        if d <= 0.02:
+            self._start_turn(turn_dir, sign_name, sim_t, openings, lidar_state)
+            return
+        self.fsm_state = 'DELAY_TURN_LEFT' if turn_dir < 0 else 'DELAY_TURN_RIGHT'
+        self.delay_dir = int(turn_dir)
+        self.delay_sign = sign_name
+        self.delay_elapsed_s = 0.0
+        self.delay_target_s = d
+        self._log(sim_t, 'Da qua %s -> di thang them %.2fs roi re' % (sign_name, d))
+        self.latched_sign = None
+        self.latched_max_h = 0.0
+        self.latched_missing_t = 0.0
+        self.sign_votes.clear()
+
     def _start_turn(self, turn_dir, sign_name, sim_t, openings, lidar_state, reason=None):
         want = 'left' if turn_dir < 0 else 'right'
         if self.decide.is_blocked(want, lidar_state):
@@ -370,6 +391,10 @@ class SmartCityController(object):
                             self.latched_max_h = primary['h'] if (primary and primary['class_name'] == winner) else latch_h
                             self.latched_missing_t = 0.0
                             self.latched_seen_t = 0.0
+                            if yolo_dets:
+                                same = [d for d in yolo_dets if d['class_name'] == self.latched_sign]
+                                if same:
+                                    latched_now = max(same, key=lambda d: d['h'])
                             self._log(sim_t, 'Khoa bien: %s (h=%.0fpx)' % (winner, self.latched_max_h))
 
         if self.latched_sign is None:
@@ -417,36 +442,43 @@ class SmartCityController(object):
                 self.latched_sign = None
 
         elif ls == 'sign_turn_left':
-            close_enough = self.latched_max_h >= exec_h
-            wall_ahead = openings['fwd_depth'] < 165.0 and openings['left'] > 0.22
-            passed_sign = close_enough and (
-                self.latched_missing_t >= 0.05
-                or (latched_now is not None and latched_now['h'] >= exec_h * 1.15)
+            # KHONG re ngay khi vua thay bien!
+            # Chi bat dau dem tre di thang khi:
+            #   (1) Bien da phong to >= exec_h VA da thoat khoi khung hinh (xe da di ngang qua bien), HOAC
+            #   (2) Bien gan tren tuong chinh dien da cuc sat mui xe (h >= 52px hoac tuong < 95px)
+            delay_l = float(self.params['left_turn_delay_s'])
+            passed_side = (self.latched_max_h >= exec_h) and (latched_now is None) and (self.latched_missing_t >= 0.05)
+            wall_very_close = (
+                (latched_now is not None and latched_now['h'] >= max(exec_h * 1.9, 52.0))
+                or (self.latched_max_h >= exec_h and openings['fwd_depth'] < 95.0)
             )
-            if (close_enough and wall_ahead) or passed_sign or (
-                    self.latched_max_h >= max(16.0, exec_h * 0.80) and openings['fwd_depth'] < 135.0):
-                self._start_turn(-1, ls, sim_t, openings, lidar_state)
+            if passed_side:
+                self._start_turn_delay(-1, ls, delay_l, sim_t, openings, lidar_state)
+            elif wall_very_close:
+                self._start_turn_delay(-1, ls, min(delay_l, 0.15), sim_t, openings, lidar_state)
 
         elif ls == 'sign_turn_right':
-            wall_d = float(self.params['right_wall_delay_s'])
-            corn_d = float(self.params['right_turn_delay_s'])
-            # Kich hoat ngay khi bien da phong to >= exec_h * 1.35 hoac vua troi khoi mep phai + tre ngan
-            big_close = (latched_now is not None and latched_now['h'] >= exec_h * 1.35)
-            wall_turn = (self.latched_max_h >= max(16.0, exec_h * 0.80) and self.latched_missing_t >= wall_d
-                         and openings['fwd_depth'] < 135.0)
-            corner_turn = (self.latched_max_h >= exec_h and self.latched_missing_t >= corn_d)
-            if big_close or wall_turn or corner_turn:
-                self._start_turn(+1, ls, sim_t, openings, lidar_state)
+            # Tuong tu: di qua bien (bien da dat >= exec_h roi thoat khoi khung hinh) -> di thang them `right_turn_delay_s` roi moi re phai!
+            delay_r = float(self.params['right_turn_delay_s'])
+            passed_side = (self.latched_max_h >= exec_h) and (latched_now is None) and (self.latched_missing_t >= 0.05)
+            wall_very_close = (
+                (latched_now is not None and latched_now['h'] >= max(exec_h * 1.9, 52.0))
+                or (self.latched_max_h >= exec_h and openings['fwd_depth'] < 95.0)
+            )
+            if passed_side:
+                self._start_turn_delay(+1, ls, delay_r, sim_t, openings, lidar_state)
+            elif wall_very_close:
+                self._start_turn_delay(+1, ls, min(delay_r, 0.15), sim_t, openings, lidar_state)
 
         elif ls == 'sign_no_entry':
-            if self.latched_max_h >= 16.0:
-                if openings['left'] > 0.22 and openings['left'] > openings['right'] + 0.08:
+            if self.latched_max_h >= max(18.0, exec_h * 0.75):
+                if openings['left'] > 0.25 and openings['left'] > openings['right'] + 0.08:
                     self._start_turn(-1, ls, sim_t, openings, lidar_state,
                                      reason='NO_ENTRY -> nhanh TRAI mo (BEV)')
-                elif openings['right'] > 0.22 and openings['right'] > openings['left'] + 0.08:
+                elif openings['right'] > 0.25 and openings['right'] > openings['left'] + 0.08:
                     self._start_turn(+1, ls, sim_t, openings, lidar_state,
                                      reason='NO_ENTRY -> nhanh PHAI mo (BEV)')
-                elif self.latched_max_h >= exec_h * 1.10:
+                elif self.latched_max_h >= exec_h * 1.25 or self.latched_missing_t >= 0.15:
                     d = -1 if openings['left'] >= openings['right'] else +1
                     self._start_turn(d, ls, sim_t, openings, lidar_state,
                                      reason='NO_ENTRY -> tranh duong cam')
@@ -517,6 +549,36 @@ class SmartCityController(object):
                 'openings': openings, 'sense_event': 'DECIDE_CONFLICT',
             }
 
+        # ---- PHA DI THANG THEM SAU KHI QUA BIEN (DELAY_TURN_LEFT / DELAY_TURN_RIGHT) ----
+        if self.fsm_state in ('DELAY_TURN_LEFT', 'DELAY_TURN_RIGHT'):
+            self.delay_elapsed_s += dt
+            hit_wall_soon = (openings['fwd_depth'] > 0.0 and openings['fwd_depth'] < 85.0)
+            if self.delay_elapsed_s >= self.delay_target_s or hit_wall_soon:
+                self._start_turn(self.delay_dir, self.delay_sign, sim_t, openings, lidar_state)
+                # Fall through ngay sang block TURN_LEFT/TURN_RIGHT o duoi trong cung frame nay!
+            else:
+                # Giua thang on dinh o toc do deu `v_corner` de delay_s ty le thuan chinh xac voi quang duong!
+                steer = 0.0
+                if ego_road is not None:
+                    path_d, _ = self._trace_lane_path(ego_road, half_lane_px=float(self.params['half_lane_px']), force_straight=True)
+                    self.debug_bev_pts = path_d
+                    if len(path_d) >= 2:
+                        tx = float(path_d[min(len(path_d) - 1, 6)][0])
+                        self.debug_target = (tx, float(path_d[min(len(path_d) - 1, 6)][1]))
+                        steer = float(np.clip(((tx - PROC_W * 0.5) / (PROC_W * 0.5)) * 0.55, -0.35, 0.35))
+                else:
+                    self.debug_bev_pts, self.debug_target = [], None
+                steer = 0.65 * steer + 0.35 * self._prev_steer
+                self._prev_steer = steer
+                target_v = max(0.18, v_corner)
+                self._throttle += max(-3.0 * dt, min(1.8 * dt, target_v - self._throttle))
+                steer, thr, sev = self.sense.filter_command(steer, self._throttle, lidar_state, dark_zone=dark_zone)
+                return {
+                    'found': ego_road is not None, 'cte': 0.0, 'steer': steer, 'throttle': thr,
+                    'mode': self.fsm_state, 'latched_sign': self.delay_sign,
+                    'openings': openings, 'sense_event': sev,
+                }
+
         if self.fsm_state in ('TURN_LEFT', 'TURN_RIGHT'):
             self.turn_elapsed_s += dt
             t_max = float(self.params['turn_duration_s'])
@@ -563,7 +625,7 @@ class SmartCityController(object):
 
         at_junction = (openings['left'] > 0.38 or openings['right'] > 0.38) and openings['fwd_depth'] > 130.0
         force_straight = (
-            self.latched_sign in ('sign_go_straight', 'sign_turn_right', 'sign_no_entry')
+            self.latched_sign in ('sign_go_straight', 'sign_turn_left', 'sign_turn_right', 'sign_no_entry')
             or at_junction
         )
         half_lane_px = float(self.params['half_lane_px'])

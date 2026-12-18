@@ -100,19 +100,39 @@ def test_fsm_see_sense_decide():
     o = ctrl.step(road_str, [], 0.033, 1.6, lidar_state=st_dark, dark_zone=True)
     assert o['sense_event'] == 'LIDAR_DARK_CORRIDOR' and o['steer'] > 0.0
 
-    # 4. DECIDE conflict: sign_turn_left vs LiDAR left blocked -> CONFLICT_PAUSE
+    # 4. Pass-sign straight delay: sees sign_turn_right -> stays straight while visible ->
+    #    after sign exits frame -> DELAY_TURN_RIGHT for right_turn_delay_s -> THEN TURN_RIGHT!
     ctrl.reset()
+    ctrl.update_params({'right_turn_delay_s': 0.50, 'sign_exec_h': 26.0})
+    tr = [{'class_id': 3, 'class_name': 'sign_turn_right', 'conf': 0.9, 'h': 32.0}]
+    ctrl.step(road_str, tr, 0.1, 2.0, ran_yolo=True)
+    o = ctrl.step(road_str, tr, 0.1, 2.1, ran_yolo=True)
+    assert o['mode'] == 'ARM_TURN_RIGHT', 'Should NOT turn while sign still visible: %s' % o['mode']
+    # Sign leaves frame -> enters DELAY_TURN_RIGHT (keeps driving straight!)
+    o = ctrl.step(road_str, [], 0.1, 2.2, ran_yolo=True)
+    assert o['mode'] == 'DELAY_TURN_RIGHT' and abs(o['steer']) < 0.4
+    for k in range(3):
+        o = ctrl.step(road_str, [], 0.1, 2.3 + k * 0.1, ran_yolo=True)
+    assert o['mode'] == 'DELAY_TURN_RIGHT'
+    # After 0.50s delay elapses -> executes TURN_RIGHT!
+    o = ctrl.step(road_str, [], 0.1, 2.6, ran_yolo=True)
+    assert o['mode'] == 'TURN_RIGHT' and o['steer'] > 0.5
+
+    # 5. DECIDE conflict: sign_turn_left (passed) vs LiDAR left blocked -> CONFLICT_PAUSE
+    ctrl.reset()
+    ctrl.update_params({'left_turn_delay_s': 0.0})
     tl = [{'class_id': 2, 'class_name': 'sign_turn_left', 'conf': 0.9, 'h': 42.0}]
     blk_l = LidarState(active=True, min_front_m=2.0, min_left_m=0.30, min_right_m=2.0)
-    ctrl.step(road_tl, tl, 0.033, 2.0, ran_yolo=True, lidar_state=blk_l)
-    o = ctrl.step(road_tl, tl, 0.033, 2.1, ran_yolo=True, lidar_state=blk_l)
+    ctrl.step(road_tl, tl, 0.05, 3.0, ran_yolo=True, lidar_state=blk_l)
+    ctrl.step(road_tl, tl, 0.05, 3.05, ran_yolo=True, lidar_state=blk_l)
+    o = ctrl.step(road_tl, [], 0.06, 3.11, ran_yolo=True, lidar_state=blk_l)
     assert o['mode'] == 'CONFLICT_PAUSE' and o['throttle'] == 0.0
 
-    # 5. SEE STOP sign -> STOP_HOLD
+    # 6. SEE STOP sign -> STOP_HOLD
     ctrl.reset()
     sd = [{'class_id': 0, 'class_name': 'sign_stop', 'conf': 0.9, 'h': 36.0}]
-    ctrl.step(road_str, sd, 0.033, 3.0, ran_yolo=True)
-    o = ctrl.step(road_str, sd, 0.033, 3.1, ran_yolo=True)
+    ctrl.step(road_str, sd, 0.033, 4.0, ran_yolo=True)
+    o = ctrl.step(road_str, sd, 0.033, 4.1, ran_yolo=True)
     assert o['mode'] == 'STOP_HOLD' and o['throttle'] == 0.0
     print('[OK] test_fsm_see_sense_decide')
 
