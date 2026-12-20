@@ -20,7 +20,7 @@ sys.path.insert(0, os.path.join(ROOT, 'src'))
 
 from smart_city.controller import SmartCityController  # noqa: E402
 from smart_city.decide import AckermannParkingSpec  # noqa: E402
-from smart_city.lane_model import LaneRoadModel  # noqa: E402
+from smart_city.lane_model import LaneRoadModel, SmartCityRoadGuard  # noqa: E402
 from smart_city.preprocess import SeeImagePreprocessor  # noqa: E402
 from smart_city.runner import SmartCityEngine  # noqa: E402
 from smart_city.see_model import DirectionalArrowVerifier, SeeYoloModel  # noqa: E402
@@ -328,8 +328,34 @@ def test_arrow_verifier():
     print('[OK] test_arrow_verifier')
 
 
+def test_road_barrier_guard():
+    import cv2  # noqa: E402
+    guard = SmartCityRoadGuard(enabled=True, roi_top=0.34)
+    # Tao anh mo phong goc khuyet chu L tren sa ban B:
+    # - Nua duoi: mat duong xam Smart City + vach ke trang crosswalk ben trong duong
+    # - Giua: vien CAM/DO chan ngang
+    # - Nua tren: mang TRANG LON ngoai duong (vong tron xanh la!)
+    img = np.full((240, 320, 3), (225, 225, 225), dtype=np.uint8)
+    img[155:240, :] = (90, 92, 90)
+    # Vach crosswalk mong ben trong mat duong (phai duoc GIU NGUYEN!)
+    for xk in range(40, 260, 28):
+        cv2.rectangle(img, (xk, 188), (xk + 10, 206), (220, 220, 220), -1)
+    # Vien cam/do ngan cach duong va vung trang ngoai duong
+    cv2.line(img, (0, 155), (320, 155), (35, 85, 215), 5)
+
+    # Gia lap model SpeedTrack bi to xanh tran 100% ca vung trang ngoai duong!
+    raw_logits = np.full((64, 128), 3.0, dtype=np.float32)
+    out = guard.refine(raw_logits, img)
+    # Vung trang ngoai duong (top rows 0..24) PHAI bi chan sach (<= 0)!
+    assert float((out[:24, :] > 0.0).mean()) == 0.0, 'Off-road white region must be blocked 100%!'
+    # Mat duong xam + vach crosswalk ben duoi (rows 42..62) PHAI duoc giu nguyen (> 85%)!
+    assert float((out[42:62, 16:112] > 0.0).mean()) > 0.85, 'Road + crosswalk inside road must be preserved!'
+    print('[OK] test_road_barrier_guard')
+
+
 def main():
     test_preprocess_and_parking_spec()
+    test_road_barrier_guard()
     test_arrow_verifier()
     test_real_models()
     test_fsm_see_sense_decide()

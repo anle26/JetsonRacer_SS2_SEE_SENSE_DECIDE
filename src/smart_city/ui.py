@@ -58,7 +58,7 @@ class SmartCityUI(object):
         w = self._widgets
         self.img_widget = w.Image(format='jpeg', width=640, height=280)
         self.status_html = w.HTML(
-            value='<b>SmartCity UI v2.9 (Arrow Verifier + Reverse-Scan + BEV Auto-Corner)</b> | Chua mo camera | Driver: <code>%s</code> | Lane: <code>%s</code> | SEE: <code>%s</code>'
+            value='<b>SmartCity UI v2.10 (Road Barrier Guard + Arrow Verifier + BEV Auto-Corner)</b> | Chua mo camera | Driver: <code>%s</code> | Lane: <code>%s</code> | SEE: <code>%s</code>'
             % (self.engine.driver_kind, self.engine.lane_model.backend, self.engine.see_model.backend)
         )
         self.log_box = w.HTML(value='<pre style="font-size:11px;max-height:110px;overflow:auto;">San sang...</pre>')
