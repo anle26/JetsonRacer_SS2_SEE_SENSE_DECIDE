@@ -514,6 +514,8 @@ class SmartCityEngine(object):
         panel2 = np.zeros((ph, pw, 3), dtype=np.uint8)
         if self.ctrl.debug_road_bev is not None:
             panel2[self.ctrl.debug_road_bev > 0] = (28, 125, 32)
+        if self.ctrl.debug_white_bev is not None:
+            panel2[self.ctrl.debug_white_bev > 0] = (235, 235, 235)
         if self.ctrl.debug_yellow_bev is not None:
             panel2[self.ctrl.debug_yellow_bev > 0] = (0, 235, 255)
         cv2.line(panel2, (pw // 2, 0), (pw // 2, ph), (70, 70, 70), 1)

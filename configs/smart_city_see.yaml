@@ -68,6 +68,8 @@ smart_city:
   # Bam vach VANG dut giua duong (vong ngoai sa ban chinh thuc) + chot mieng hem khi mat line vang!
   yellow_follow: 1.0
   yellow_alley_trigger: 1.0
+  # Tach bien bang LINE TRANG lien net + vien DO ngoai (cat sach dao xanh soc den bi to nham!)
+  white_border_cut: 1.0
   alley_offset_s: 0.20
   alley_align_frac: 0.62
   stop_hold_s: 3.2

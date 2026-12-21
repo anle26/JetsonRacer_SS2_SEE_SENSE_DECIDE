@@ -297,6 +297,23 @@ def test_fsm_see_sense_decide():
     for k in range(8):
         o = ctrl.step(road_str, [], 0.10, 16.1 + k * 0.10, ran_yolo=True, frame_bgr=img_no_yel)
     assert o['mode'] == 'LANE_FOLLOW', 'Closed-loop alley align should exit turn cleanly into narrow alley: %s' % o['mode']
+
+    # 14. Tach bien bang LINE TRANG lien net (Polar Raycast) cat sach 2 dao xanh soc den ma GIU NGUYEN crosswalk!
+    ctrl.reset()
+    alley = np.full((240, 320, 3), (20, 20, 20), dtype=np.uint8)
+    pts_l = np.array([[0, 240], [70, 240], [125, 82], [0, 82]], np.int32)
+    pts_r = np.array([[320, 240], [250, 240], [195, 82], [320, 82]], np.int32)
+    cv2.fillPoly(alley, [pts_l], (22, 65, 22))
+    cv2.fillPoly(alley, [pts_r], (22, 65, 22))
+    cv2.line(alley, (70, 240), (125, 82), (225, 225, 225), 4)
+    cv2.line(alley, (250, 240), (195, 82), (225, 225, 225), 4)
+    for xk in range(122, 198, 13):
+        cv2.rectangle(alley, (xk, 140), (xk + 6, 158), (225, 225, 225), -1)
+    # Gia lap model road to tran 100% ca 2 dao xanh 2 ben!
+    o = ctrl.step(road_wide, [], 0.10, 17.0, ran_yolo=True, frame_bgr=alley)
+    op = o['openings']
+    assert op['left'] < 0.15 and op['right'] < 0.15, 'Islands behind white borders must be cut: %s' % op
+    assert op['fwd'] >= 0.65 and op['fwd_depth'] >= 220.0, 'Crosswalk in alley must stay open: %s' % op
     print('[OK] test_fsm_see_sense_decide')
 
 
