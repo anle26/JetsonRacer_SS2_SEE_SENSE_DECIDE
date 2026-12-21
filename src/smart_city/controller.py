@@ -419,7 +419,7 @@ class SmartCityController(object):
                 hc = st1[:, cv2.CC_STAT_HEIGHT]
                 x0c = st1[:, cv2.CC_STAT_LEFT]
                 y0c = st1[:, cv2.CC_STAT_TOP]
-                far_cw = (y0c < 36) & (x0c >= 44) & ((x0c + wc) <= 84) & (wc < 22) & (hc < 18)
+                far_cw = (y0c < 46) & (x0c >= 38) & ((x0c + wc) <= 90) & (wc <= 44) & (hc <= 20)
                 keep_lut[1:] = (((wc * wc + hc * hc) >= 256) & (area >= 14) & (~far_cw)).astype(np.uint8)
             w_long = keep_lut[wlbl]
 
@@ -714,21 +714,21 @@ class SmartCityController(object):
                         )
                         can_override = (
                             self.latched_sign is None
-                            or (self.latched_sign == 'sign_go_straight' and latched_now is None)
+                            or (self.latched_sign in ('sign_go_straight', 'sign_no_entry') and latched_now is None)
                             or inner_beats_outer
                             or (primary is not None and primary['class_name'] == winner
                                 and primary['h'] >= self.latched_max_h * 0.9)
                         )
                         if can_override:
-                            if (self.latched_sign == 'sign_go_straight'
+                            if (self.latched_sign in ('sign_go_straight', 'sign_no_entry')
                                     and self.latched_max_h >= exec_h * 0.80
                                     and self.latched_missing_t >= 0.15):
                                 self.signs_obeyed.append({
                                     't': round(float(sim_t), 2),
-                                    'sign': 'sign_go_straight',
+                                    'sign': self.latched_sign,
                                     'action': 'GO_STRAIGHT',
                                 })
-                                self._log(sim_t, 'Hoan thanh di thang qua sign_go_straight')
+                                self._log(sim_t, 'Hoan thanh di thang qua %s' % self.latched_sign)
                             self.latched_sign = winner
                             self.latched_max_h = primary['h'] if (primary and primary['class_name'] == winner) else latch_h
                             self.latched_missing_t = 0.0
@@ -802,17 +802,33 @@ class SmartCityController(object):
                 self._start_turn_delay(+1, ls, 0.0 if bumper_dead_end else delay_r, sim_t, openings, lidar_state)
 
         elif ls == 'sign_no_entry':
-            if self.latched_max_h >= max(26.0, exec_h):
-                if openings['left'] > 0.25 and openings['left'] > openings['right'] + 0.08:
+            # Bien CAM VAO ben phai -> chi duoc DI THANG hoac RE TRAI, UU TIEN DI THANG!
+            front_lidar_blk = (
+                lidar_state is not None
+                and getattr(lidar_state, 'active', False)
+                and float(getattr(lidar_state, 'min_front_m', 9.9)) < float(self.params['lidar_branch_blocked_m'])
+            )
+            fwd_open = (not front_lidar_blk) and (openings['fwd'] >= 0.25 or openings['fwd_depth'] >= 120.0)
+            if fwd_open:
+                # Uu tien DI THANG (force_straight=True giu thang tam qua nga tu, khong re phai/trai!)
+                if self.latched_max_h >= exec_h * 0.80 and self.latched_missing_t >= 0.55:
+                    self.signs_obeyed.append({'t': round(float(sim_t), 2), 'sign': ls, 'action': 'GO_STRAIGHT'})
+                    self._log(sim_t, 'NO_ENTRY -> uu tien DI THANG (qua bien)')
+                    self.latched_sign = None
+                    self.sign_votes.clear()
+                elif self.latched_missing_t >= 1.8:
+                    self.latched_sign = None
+            elif self.latched_max_h >= max(26.0, exec_h):
+                # Phia truoc cut/bi chan (khong di thang duoc) -> uu tien RE TRAI!
+                if openings['left'] >= 0.18 or openings['left'] >= openings['right'] - 0.10:
                     self._start_turn(-1, ls, sim_t, openings, lidar_state,
-                                     reason='NO_ENTRY -> nhanh TRAI mo (BEV)')
-                elif openings['right'] > 0.25 and openings['right'] > openings['left'] + 0.08:
+                                     reason='NO_ENTRY (phia truoc cut) -> re TRAI')
+                elif openings['right'] > 0.30 and openings['left'] < 0.15:
                     self._start_turn(+1, ls, sim_t, openings, lidar_state,
-                                     reason='NO_ENTRY -> nhanh PHAI mo (BEV)')
+                                     reason='NO_ENTRY (trai & thang deu cut) -> re PHAI thoat')
                 elif self.latched_max_h >= exec_h * 1.35 or self.latched_missing_t >= 0.15:
-                    d = -1 if openings['left'] >= openings['right'] else +1
-                    self._start_turn(d, ls, sim_t, openings, lidar_state,
-                                     reason='NO_ENTRY -> tranh duong cam')
+                    self._start_turn(-1, ls, sim_t, openings, lidar_state,
+                                     reason='NO_ENTRY -> re TRAI tranh duong cam')
 
     def _check_bev_auto_corner(self, openings, dt, sim_t, lidar_state):
         """Du doan huong cua tu mat duong BEV (Model 1) khi KHONG nhin thay bien bao.
@@ -1329,8 +1345,10 @@ class SmartCityController(object):
         steer, thr, sev = self.sense.filter_command(steer, self._throttle, lidar_state, dark_zone=dark_zone)
         cte = float(np.clip((pts[0, 0] - PROC_W * 0.5) / (PROC_W * 0.5), -1.0, 1.0))
         mode = 'STRAIGHT_LOCK' if self.latched_sign == 'sign_go_straight' else (
-            'ARM_' + self.latched_sign.replace('sign_', '').upper() if self.latched_sign else (
-                'YELLOW_FOLLOW' if using_yellow else 'LANE_FOLLOW'
+            'NO_ENTRY_STRAIGHT' if self.latched_sign == 'sign_no_entry' else (
+                'ARM_' + self.latched_sign.replace('sign_', '').upper() if self.latched_sign else (
+                    'YELLOW_FOLLOW' if using_yellow else 'LANE_FOLLOW'
+                )
             )
         )
         return {

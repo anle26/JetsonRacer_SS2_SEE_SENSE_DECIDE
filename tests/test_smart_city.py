@@ -381,6 +381,29 @@ def test_fsm_see_sense_decide():
     assert o['latched_sign'] == 'sign_turn_right' and o['mode'] == 'ARM_TURN_RIGHT', (
         'Close curb sign must still beat tiny far next-intersection sign: %s' % o
     )
+
+    # 18. Bien CAM VAO (sign_no_entry): chi duoc DI THANG hoac RE TRAI -> UU TIEN DI THANG!
+    # 18a. Nga tu co ca duong THANG va nhanh TRAI mo -> PHAI chon DI THANG (NO_ENTRY_STRAIGHT), KHONG re trai!
+    ctrl.reset()
+    ne_close = [{'class_id': 5, 'class_name': 'sign_no_entry', 'conf': 0.90, 'h': 52.0, 'cx': 275.0}]
+    ctrl.step(road_4way, ne_close, 0.10, 21.0, ran_yolo=True)
+    o = ctrl.step(road_4way, ne_close, 0.10, 21.1, ran_yolo=True)
+    assert o['mode'] == 'NO_ENTRY_STRAIGHT' and abs(o['steer']) < 0.25, (
+        'NO_ENTRY with straight open MUST prioritize going straight: %s' % o
+    )
+    # Di thang qua bien (>= 0.55s) -> hoan tat GO_STRAIGHT & tra ve LANE_FOLLOW!
+    for k in range(6):
+        o = ctrl.step(road_4way, [], 0.10, 21.2 + k * 0.10, ran_yolo=True)
+    assert o['mode'] == 'LANE_FOLLOW' and any(e['action'] == 'GO_STRAIGHT' for e in ctrl.signs_obeyed)
+
+    # 18b. Nga 3 chu T phia truoc CUT (khong di thang duoc), ca trai & phai deu mo -> PHAI RE TRAI (khong vao cam phai)!
+    ctrl.reset()
+    road_t_both = _make_road_logits(True, True, False)
+    ctrl.step(road_t_both, ne_close, 0.10, 22.0, ran_yolo=True)
+    o = ctrl.step(road_t_both, ne_close, 0.10, 22.1, ran_yolo=True)
+    assert o['mode'] == 'TURN_LEFT' and o['steer'] < -0.5, (
+        'NO_ENTRY with straight closed MUST turn LEFT: %s' % o
+    )
     print('[OK] test_fsm_see_sense_decide')
 
 
