@@ -518,6 +518,21 @@ class SmartCityEngine(object):
             panel2[self.ctrl.debug_white_bev > 0] = (235, 235, 235)
         if self.ctrl.debug_yellow_bev is not None:
             panel2[self.ctrl.debug_yellow_bev > 0] = (0, 235, 255)
+        # Ve vach CAM danh dau goc ngang trang (GOC_L / GOC_R) & vach TIM danh dau CROSSWALK!
+        if self.ctrl.corner_l_y is not None:
+            yl = int(round(self.ctrl.corner_l_y))
+            cv2.line(panel2, (8, yl), (140, yl), (0, 165, 255), 2)
+        if self.ctrl.corner_r_y is not None:
+            yr = int(round(self.ctrl.corner_r_y))
+            cv2.line(panel2, (180, yr), (pw - 8, yr), (0, 165, 255), 2)
+        if self.ctrl.crosswalk_y is not None:
+            ycw = int(round(self.ctrl.crosswalk_y))
+            cv2.line(panel2, (90, ycw), (pw - 90, ycw), (255, 110, 255), 2)
+            cv2.putText(panel2, 'CW', (92, max(14, ycw - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (255, 150, 255), 1, cv2.LINE_AA)
+        trig_y = int(round(float(self.ctrl.params.get('white_corner_trigger_y', 172.0))))
+        if self._last_ctrl and self._last_ctrl.get('mode', '').startswith(('ARM_TURN', 'DELAY_TURN')):
+            for xd in range(8, pw - 8, 12):
+                cv2.line(panel2, (xd, trig_y), (min(pw - 8, xd + 6), trig_y), (0, 140, 255), 1)
         cv2.line(panel2, (pw // 2, 0), (pw // 2, ph), (70, 70, 70), 1)
         if len(self.ctrl.debug_bev_pts) >= 2:
             pts = np.array([[int(p[0]), int(p[1])] for p in self.ctrl.debug_bev_pts], np.int32)

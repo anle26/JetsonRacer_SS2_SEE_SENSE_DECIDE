@@ -314,6 +314,49 @@ def test_fsm_see_sense_decide():
     op = o['openings']
     assert op['left'] < 0.15 and op['right'] < 0.15, 'Islands behind white borders must be cut: %s' % op
     assert op['fwd'] >= 0.65 and op['fwd_depth'] >= 220.0, 'Crosswalk in alley must stay open: %s' % op
+
+    # 15. Chot diem re trong hem nho dua vao GOC NGANG TRANG (white_corner_trigger_y):
+    #     Khoa sign_turn_right -> qua bien (delay=1.50s) -> vach ngang goc trang tien sat banh truoc (y>=172)
+    #     -> tu dong chot diem re sau ~0.15s (KHONG can doi het 1.50s)!
+    ctrl.reset()
+    ctrl.update_params({'right_turn_delay_s': 1.50, 'right_swing_out_s': 0.0, 'alley_offset_s': 0.15, 'white_corner_trigger_y': 170.0})
+    # Tao anh hem co vach ngang trang gan banh truoc ben PHAI (y_img=185 -> BEV y ~ 195 >= 170!)
+    alley_corner = np.full((240, 320, 3), (20, 20, 20), dtype=np.uint8)
+    cv2.line(alley_corner, (75, 240), (120, 95), (230, 230, 230), 4)
+    cv2.line(alley_corner, (235, 240), (218, 178), (230, 230, 230), 4)
+    cv2.line(alley_corner, (218, 178), (318, 178), (230, 230, 230), 5)  # goc ngang trang ben PHAI!
+    tr_c = [{'class_id': 3, 'class_name': 'sign_turn_right', 'conf': 0.9, 'h': 38.0, 'cx': 270.0}]
+    ctrl.step(road_wide, tr_c, 0.10, 18.0, ran_yolo=True, frame_bgr=alley)
+    ctrl.step(road_wide, tr_c, 0.10, 18.1, ran_yolo=True, frame_bgr=alley)
+    ctrl.step(road_wide, [], 0.12, 18.22, ran_yolo=True, frame_bgr=alley)
+    o = ctrl.step(road_wide, [], 0.12, 18.34, ran_yolo=True, frame_bgr=alley)
+    assert o['mode'] == 'DELAY_TURN_RIGHT'
+    # Goc ngang trang ben PHAI xuat hien sat banh truoc -> phai chot & TURN_RIGHT ngay trong <=0.30s!
+    for k in range(3):
+        o = ctrl.step(road_wide, [], 0.10, 18.44 + k * 0.10, ran_yolo=True, frame_bgr=alley_corner)
+    assert ctrl.corner_r_y is not None and ctrl.corner_r_y >= 170.0
+    assert o['mode'] == 'TURN_RIGHT', 'White horizontal corner line must lock turn point: %s' % o['mode']
+
+    # 16. Chot diem re tai nga tu bang VACH QUA DUONG (CROSSWALK):
+    #     Khoa sign_turn_left -> qua bien (delay=1.50s) -> banh truoc di qua vach crosswalk (y>=190) -> chot re!
+    ctrl.reset()
+    ctrl.update_params({'left_turn_delay_s': 1.50, 'alley_offset_s': 0.15, 'white_corner_trigger_y': 170.0})
+    alley_no_cw = np.full((240, 320, 3), (20, 20, 20), dtype=np.uint8)
+    cv2.line(alley_no_cw, (70, 240), (125, 82), (225, 225, 225), 4)
+    cv2.line(alley_no_cw, (250, 240), (195, 82), (225, 225, 225), 4)
+    alley_near_cw = alley_no_cw.copy()
+    for xk in range(105, 215, 16):
+        cv2.rectangle(alley_near_cw, (xk, 185), (xk + 7, 208), (230, 230, 230), -1)
+    tl_cw = [{'class_id': 2, 'class_name': 'sign_turn_left', 'conf': 0.9, 'h': 38.0, 'cx': 270.0}]
+    ctrl.step(road_wide, tl_cw, 0.10, 19.0, ran_yolo=True, frame_bgr=alley_no_cw)
+    ctrl.step(road_wide, tl_cw, 0.10, 19.1, ran_yolo=True, frame_bgr=alley_no_cw)
+    ctrl.step(road_wide, [], 0.12, 19.22, ran_yolo=True, frame_bgr=alley_no_cw)
+    o = ctrl.step(road_wide, [], 0.12, 19.34, ran_yolo=True, frame_bgr=alley_no_cw)
+    assert o['mode'] == 'DELAY_TURN_LEFT'
+    for k in range(3):
+        o = ctrl.step(road_wide, [], 0.10, 19.44 + k * 0.10, ran_yolo=True, frame_bgr=alley_near_cw)
+    assert ctrl.crosswalk_y is not None and ctrl.crosswalk_y >= 188.0
+    assert o['mode'] == 'TURN_LEFT', 'Crosswalk before intersection must lock turn point: %s' % o['mode']
     print('[OK] test_fsm_see_sense_decide')
 
 

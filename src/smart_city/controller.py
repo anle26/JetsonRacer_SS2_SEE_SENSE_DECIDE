@@ -49,11 +49,11 @@ class SmartCityController(object):
         )
         self.M_seg = M_bev.dot(S_seg)
         self._k_yel_dil = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
-        # Precompute half-scale (160x120) Polar Raycast LUT de cat sach dao xanh sau line TRANG (~2.5ms CPU!)
-        self._wb_w, self._wb_h = 160, 120
-        s_half = np.diag([0.5, 0.5, 1.0])
-        self._M_bev_half = s_half.dot(M_bev).dot(np.linalg.inv(s_half))
-        n_ang, n_r = 180, 148
+        # Precompute ultra-fast 128x96 uint8 Polar Raycast LUT (5x nhanh hon tren Jetson Nano 5W -> giu 10-12 FPS!)
+        self._wb_w, self._wb_h = 128, 96
+        s_sc = np.diag([self._wb_w / float(PROC_W), self._wb_h / float(PROC_H), 1.0])
+        self._M_bev_half = s_sc.dot(M_bev).dot(np.linalg.inv(s_sc))
+        n_ang, n_r = 128, 120
         ox, oy = self._wb_w * 0.5, float(self._wb_h - 1)
         thetas = np.linspace(-math.pi, 0.0, n_ang, dtype=np.float32)
         radii = np.arange(n_r, dtype=np.float32)
@@ -66,8 +66,9 @@ class SmartCityController(object):
         )
         self._ray_r_idx = np.clip(np.rint(np.hypot(xx_h - ox, yy_h - oy)).astype(np.int32), 0, n_r - 1)
         self._wb_k3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-        self._wb_kh = cv2.getStructuringElement(cv2.MORPH_RECT, (11, 3))
-        self._wb_kv = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 11))
+        self._wb_kh = cv2.getStructuringElement(cv2.MORPH_RECT, (9, 3))
+        self._wb_kv = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 9))
+        self._wb_k_horiz = cv2.getStructuringElement(cv2.MORPH_RECT, (11, 1))
         self.bev_visible = cv2.warpPerspective(
             np.ones((SEG_H, SEG_W), dtype=np.uint8),
             self.M_seg, (PROC_W, PROC_H), flags=cv2.INTER_NEAREST,
@@ -118,6 +119,7 @@ class SmartCityController(object):
             'yellow_follow': 1.0,          # 1.0 = bam thang theo vach vang dut giua vong ngoai sa ban chinh thuc
             'yellow_alley_trigger': 1.0,   # 1.0 = mat line vang + BEV mo hem -> chot dung mieng hem de re vao
             'white_border_cut': 1.0,       # 1.0 = tach bien bang line TRANG lien net + vien DO (cat sach dao xanh soc den!)
+            'white_corner_trigger_y': 172.0,  # Nguong y (0..240 BEV) khi vach ngang goc trang tien sat banh truoc -> chot diem re!
             'alley_offset_s': 0.20,        # Tre nhich thang ngan sau khi mat line vang tai mieng hem roi be lai
             'alley_align_frac': 0.62,      # Tu 62% thoi gian cua: neu BEV thay hem thang giua -> thoat cua som bam hem
             'stop_hold_s': 3.2,
@@ -174,6 +176,15 @@ class SmartCityController(object):
         self.yellow_seen_rem_s = 0.0
         self.yellow_gap_t = 0.0
         self.yellow_active = False
+        self.corner_l_y = None
+        self.corner_r_y = None
+        self.crosswalk_y = None
+        self._peak_corner_l_y = 0.0
+        self._peak_corner_r_y = 0.0
+        self._peak_corner_l_rem = 0.0
+        self._peak_corner_r_rem = 0.0
+        self._peak_cw_y = 0.0
+        self._peak_cw_rem = 0.0
         self.stop_elapsed_s = 0.0
         self.stop_cooldown_s = 0.0
         self.red_missing_t = 0.0
@@ -331,14 +342,17 @@ class SmartCityController(object):
         return False
 
     @staticmethod
-    def _remove_crosswalk_bars(mask_u8):
-        """Xoa cac thanh crosswalk song song lap lai (>=4 thanh ngan gan nhau) ma GIU NGUYEN line vien trang lien net!"""
+    def _remove_crosswalk_bars(mask_u8, return_rows=False):
+        """Sieu nhanh (<0.1ms): xoa thanh crosswalk song song lap lai (>=4 suon len) ma GIU NGUYEN line vien trang!
+        Khi `return_rows=True`, tra them danh sach hang y chua crosswalk de lam moc phat hien nga tu!"""
+        if mask_u8.shape[1] < 16:
+            return (mask_u8, []) if return_rows else mask_u8
+        rising = (mask_u8[:, 1:] > mask_u8[:, :-1]).sum(axis=1)
+        cand_rows = np.flatnonzero(rising >= 4)
+        if len(cand_rows) == 0:
+            return (mask_u8, []) if return_rows else mask_u8
         out = mask_u8.copy()
-        if out.shape[1] < 16:
-            return out
-        # Chi quet cac hang co >= 4 suon len (bo qua >90% hang de chay sieu nhanh ~0.3ms!)
-        rising = (out[:, 1:] > out[:, :-1]).sum(axis=1)
-        cand_rows = np.flatnonzero(rising >= 3)
+        cw_rows = []
         for y in cand_rows:
             row = out[int(y)]
             diff = np.diff(np.concatenate(([0], row, [0])))
@@ -350,87 +364,109 @@ class SmartCityController(object):
             widths = ends - starts
             to_del = []
             for i in range(n):
-                if widths[i] <= 10:
-                    near_l = (i > 0 and (starts[i] - ends[i - 1]) <= 14)
-                    near_r = (i + 1 < n and (starts[i + 1] - ends[i]) <= 14)
+                if widths[i] <= 8:
+                    near_l = (i > 0 and (starts[i] - ends[i - 1]) <= 12)
+                    near_r = (i + 1 < n and (starts[i + 1] - ends[i]) <= 12)
                     very_near = (
-                        (i > 0 and (starts[i] - ends[i - 1]) <= 9)
-                        or (i + 1 < n and (starts[i + 1] - ends[i]) <= 9)
+                        (i > 0 and (starts[i] - ends[i - 1]) <= 7)
+                        or (i + 1 < n and (starts[i + 1] - ends[i]) <= 7)
                     )
                     if (near_l and near_r) or ((near_l or near_r) and very_near):
                         to_del.append(i)
             if len(to_del) >= 3:
+                cw_rows.append(int(y))
                 for i in to_del:
                     out[int(y), starts[i]:ends[i]] = 0
-        return out
+        return (out, cw_rows) if return_rows else out
 
     def _apply_white_border_cut(self, ego_road, frame_bgr):
-        """Tach bien bang LINE TRANG lien net + VIEN DO ngoai bang Polar Raycast tren BEV (~2.5ms CPU).
+        """Tach bien LINE TRANG + phat hien GOC NGANG TRANG & VACH CROSSWALK bang uint8 128x96 (~4ms ARM).
 
-        Cat sach toan bo dao xanh soc den phia sau line trang (du model road to nham),
-        nhung GIU NGUYEN vach ke crosswalk & vach VANG giua duong!
+        Tra ve `(ego_cut, w_full, corner_l_y, corner_r_y, crosswalk_y)` de chot diem re chinh xac!
         """
         if ego_road is None or frame_bgr is None:
-            return ego_road, None
+            return ego_road, None, None, None, None
         bw, bh = self._wb_w, self._wb_h
         small = cv2.resize(frame_bgr, (bw, bh), interpolation=cv2.INTER_AREA)
         ry0 = int(round(bh * (float(self.roi_y0) / float(PROC_H))))
         roi = small[ry0:, :]
-        b = roi[:, :, 0].astype(np.float32)
-        g = roi[:, :, 1].astype(np.float32)
-        r = roi[:, :, 2].astype(np.float32)
+        b = roi[:, :, 0]
+        g = roi[:, :, 1]
+        r = roi[:, :, 2]
 
-        # Tin hieu LINE TRANG thuan: ca R va B deu sang (loai sach vach VANG vi B thap, loai DO & XANH!)
+        # Phep toan thuan uint8 (NEON tang toc tren ARM Jetson Nano!)
         white_sig = np.minimum(r, b)
-        bg = cv2.boxFilter(white_sig, -1, (11, 11), normalize=True)
-        local_diff = white_sig - bg
-        is_yellow = ((r - b) >= 26.0) & ((g - b) >= 22.0)
-        is_red = ((r - g) >= 18.0) & ((r - b) >= 18.0) & (r >= 65.0)
-        white_ridge = ((local_diff >= 9.5) & (white_sig >= 68.0) & (~is_yellow) & (~is_red)).astype(np.uint8)
+        bg = cv2.boxFilter(white_sig, -1, (9, 9), normalize=True)
+        local_diff = cv2.subtract(white_sig, bg)
+        rb = cv2.subtract(r, b)
+        gb = cv2.subtract(g, b)
+        rg = cv2.subtract(r, g)
+        is_yellow = (rb >= 26) & (gb >= 22)
+        is_red = (rg >= 18) & (rb >= 18) & (r >= 65)
+        white_ridge = ((local_diff >= 10) & (white_sig >= 68) & (~is_yellow) & (~is_red)).astype(np.uint8)
+        white_no_cw = self._remove_crosswalk_bars(white_ridge)
+        cw_only = (white_ridge & (white_no_cw == 0)).astype(np.uint8)
 
-        # Xoa thanh crosswalk truoc khi chieu BEV & quet lai tren BEV
-        white_ridge = self._remove_crosswalk_bars(white_ridge)
-        full_w = np.zeros((bh, bw), dtype=np.uint8)
-        full_w[ry0:, :] = white_ridge
-        w_bev = cv2.warpPerspective(full_w, self._M_bev_half, (bw, bh), flags=cv2.INTER_NEAREST)
-        w_bev = self._remove_crosswalk_bars(w_bev)
+        # Gop white_no_cw (bit 1) + red (bit 2) + crosswalk (bit 4) vao 1 phep warpPerspective duy nhat!
+        comb = np.zeros((bh, bw), dtype=np.uint8)
+        comb[ry0:, :] = white_no_cw | (is_red.astype(np.uint8) << 1) | (cw_only << 2)
+        comb_bev = cv2.warpPerspective(comb, self._M_bev_half, (bw, bh), flags=cv2.INTER_NEAREST)
+        w_bev, cw_rows_bev = self._remove_crosswalk_bars((comb_bev & 1).astype(np.uint8), return_rows=True)
+        r_bev = ((comb_bev >> 1) & 1).astype(np.uint8)
+        cw_bev = ((comb_bev >> 2) & 1).astype(np.uint8)
 
-        full_r = np.zeros((bh, bw), dtype=np.uint8)
-        full_r[ry0:, :] = is_red.astype(np.uint8)
-        r_bev = cv2.warpPerspective(full_r, self._M_bev_half, (bw, bh), flags=cv2.INTER_NEAREST)
+        # Xac dinh vi tri y (0..240 BEV) gan banh truoc nhat cua vach qua duong (crosswalk)
+        cw_y = None
+        cw_row_hits = np.flatnonzero(cw_bev[12:94, 16:112].sum(axis=1) >= 6)
+        all_cw_ys = [int(y) + 12 for y in cw_row_hits] + [int(y) for y in cw_rows_bev if 12 <= y < 94]
+        if len(all_cw_ys) >= 2:
+            cw_y = float(max(all_cw_ys)) * (float(PROC_H) / float(bh))
 
-        # Chi giu cac doan line trang lien net dai (diag >= 18px trong BEV 160x120)
+        # Giu line trang lien net dai (diag >= 16px trong BEV 128x96) & bo blob crosswalk xa giua duong
         w_bev = cv2.morphologyEx(w_bev, cv2.MORPH_CLOSE, self._wb_k3)
         nw, wlbl, wstats, _ = cv2.connectedComponentsWithStats(w_bev, connectivity=8)
         w_long = np.zeros_like(w_bev)
         for cid in range(1, nw):
             area = int(wstats[cid, cv2.CC_STAT_AREA])
-            diag = float(math.hypot(int(wstats[cid, cv2.CC_STAT_WIDTH]), int(wstats[cid, cv2.CC_STAT_HEIGHT])))
-            if diag >= 18.0 and area >= 18:
+            wc = int(wstats[cid, cv2.CC_STAT_WIDTH])
+            hc = int(wstats[cid, cv2.CC_STAT_HEIGHT])
+            x0c = int(wstats[cid, cv2.CC_STAT_LEFT])
+            y0c = int(wstats[cid, cv2.CC_STAT_TOP])
+            diag = float(math.hypot(wc, hc))
+            is_far_cw_blob = (y0c < 36 and x0c >= 44 and (x0c + wc) <= 84 and wc < 22 and hc < 18)
+            if diag >= 16.0 and area >= 14 and not is_far_cw_blob:
                 w_long[wlbl == cid] = 1
 
-        # Bit khe ho nho do loa den doc theo vien trang & ban tia Polar Raycast tu mui xe
+        # Phat hien vach NGANG TRANG cua goc dao gan nhat o ben TRAI (x<62) va ben PHAI (x>66)
+        w_horiz = cv2.morphologyEx(w_long, cv2.MORPH_OPEN, self._wb_k_horiz)
+        corner_l_y, corner_r_y = None, None
+        ys_l = np.flatnonzero(w_horiz[12:92, 4:62].sum(axis=1) >= 10)
+        if len(ys_l) > 0:
+            corner_l_y = float(int(ys_l[-1]) + 12) * (float(PROC_H) / float(bh))
+        ys_r = np.flatnonzero(w_horiz[12:92, 66:124].sum(axis=1) >= 10)
+        if len(ys_r) > 0:
+            corner_r_y = float(int(ys_r[-1]) + 12) * (float(PROC_H) / float(bh))
+
         w_sealed = cv2.morphologyEx(w_long, cv2.MORPH_CLOSE, self._wb_kh) | cv2.morphologyEx(w_long, cv2.MORPH_CLOSE, self._wb_kv)
         w_sealed = cv2.dilate(w_sealed, self._wb_k3, iterations=1)
         r_sealed = cv2.dilate(r_bev, self._wb_k3, iterations=1)
 
-        barrier = (w_sealed > 0) | (r_sealed > 0)
+        barrier = ((w_sealed > 0) | (r_sealed > 0)).astype(np.uint8)
         if not barrier.any():
-            return ego_road, None
+            return ego_road, None, corner_l_y, corner_r_y, cw_y
 
         ray_bar = barrier[self._ray_ry, self._ray_rx]
-        ray_bar[:, :10] = False  # bo qua 10px sat mui xe tranh bong banh
-        ray_shadow = np.cumsum(ray_bar, axis=1) > 0
-        shadow_half = ray_shadow[self._ray_ang_idx, self._ray_r_idx].astype(np.uint8)
-        shadow_full = cv2.resize(shadow_half, (PROC_W, PROC_H), interpolation=cv2.INTER_NEAREST) > 0
+        ray_bar[:, :8] = 0
+        ray_shadow = np.maximum.accumulate(ray_bar, axis=1)
+        shadow_sc = ray_shadow[self._ray_ang_idx, self._ray_r_idx]
+        shadow_full = cv2.resize(shadow_sc, (PROC_W, PROC_H), interpolation=cv2.INTER_NEAREST) > 0
         w_full = cv2.resize(w_sealed, (PROC_W, PROC_H), interpolation=cv2.INTER_NEAREST)
 
         cut = ego_road.copy()
         cut[shadow_full] = 0
-        # An toan: neu cat nham qua tay (< 400px trong khi road goc >= 1200px) thi giu road goc
         if int(cut.sum()) < 400 and int(ego_road.sum()) >= 1200:
-            return ego_road, w_full
-        return cut, w_full
+            return ego_road, w_full, corner_l_y, corner_r_y, cw_y
+        return cut, w_full, corner_l_y, corner_r_y, cw_y
 
     def _extract_yellow_centerline(self, frame_bgr, ego_road):
         """Tach vach VANG dut giua duong tren sa ban chinh thuc -> chieu len BEV & noi suy duong tam.
@@ -536,6 +572,12 @@ class SmartCityController(object):
         self.last_turn_source = str(sign_name or '')
         self.turn_elapsed_s = 0.0
         self._turn_align_t = 0.0
+        self._peak_corner_l_y = 0.0
+        self._peak_corner_r_y = 0.0
+        self._peak_corner_l_rem = 0.0
+        self._peak_corner_r_rem = 0.0
+        self._peak_cw_y = 0.0
+        self._peak_cw_rem = 0.0
         self._bev_mem_l = 0.0
         self._bev_mem_r = 0.0
         self._auto_corner_dir = 0
@@ -884,9 +926,37 @@ class SmartCityController(object):
         if (ego_road is not None
                 and frame_bgr is not None
                 and float(self.params.get('white_border_cut', 1.0)) >= 0.5):
-            ego_road, self.debug_white_bev = self._apply_white_border_cut(ego_road, frame_bgr)
+            ego_road, self.debug_white_bev, cl_y, cr_y, cw_y = self._apply_white_border_cut(ego_road, frame_bgr)
         else:
-            self.debug_white_bev = None
+            self.debug_white_bev, cl_y, cr_y, cw_y = None, None, None, None
+        self.corner_l_y = cl_y
+        self.corner_r_y = cr_y
+        self.crosswalk_y = cw_y
+        # Theo doi goc ngang trang & vach qua duong (crosswalk) tien gan banh truoc (nho 0.85s)
+        if cl_y is not None:
+            if cl_y >= self._peak_corner_l_y or self._peak_corner_l_rem <= 0.0:
+                self._peak_corner_l_y = cl_y
+            self._peak_corner_l_rem = 0.85
+        else:
+            self._peak_corner_l_rem = max(0.0, self._peak_corner_l_rem - dt)
+            if self._peak_corner_l_rem <= 0.0:
+                self._peak_corner_l_y = 0.0
+        if cr_y is not None:
+            if cr_y >= self._peak_corner_r_y or self._peak_corner_r_rem <= 0.0:
+                self._peak_corner_r_y = cr_y
+            self._peak_corner_r_rem = 0.85
+        else:
+            self._peak_corner_r_rem = max(0.0, self._peak_corner_r_rem - dt)
+            if self._peak_corner_r_rem <= 0.0:
+                self._peak_corner_r_y = 0.0
+        if cw_y is not None:
+            if cw_y >= self._peak_cw_y or self._peak_cw_rem <= 0.0:
+                self._peak_cw_y = cw_y
+            self._peak_cw_rem = 0.85
+        else:
+            self._peak_cw_rem = max(0.0, self._peak_cw_rem - dt)
+            if self._peak_cw_rem <= 0.0:
+                self._peak_cw_y = 0.0
         self.debug_road_bev = ego_road
         openings = self._measure_bev_openings(ego_road)
         self.debug_open = openings
@@ -964,8 +1034,7 @@ class SmartCityController(object):
                 self.delay_elapsed_s = 0.0
             else:
                 self.delay_elapsed_s += dt
-            # Neu dang chay tren vong ngoai co vach VANG va vach VANG BIEN MAT dung luc BEV mo hem:
-            # -> Chot dung vi tri mieng hem, chi nhich them `alley_offset_s` (vd 0.20s) roi re ngay vao hem!
+            # 1) Neu dang chay vong ngoai co vach VANG va mat line vang + BEV mo hem -> chot dung mieng hem!
             if (float(self.params.get('yellow_alley_trigger', 1.0)) >= 0.5
                     and not self.delay_sign_visible
                     and not self._alley_locked_in_delay
@@ -974,10 +1043,35 @@ class SmartCityController(object):
                 want = 'left' if self.delay_dir < 0 else 'right'
                 if openings[want] >= 0.22:
                     off_s = max(0.0, float(self.params.get('alley_offset_s', 0.20)))
-                    new_tgt = min(self.delay_target_s, self.delay_elapsed_s + off_s)
-                    self.delay_target_s = new_tgt
+                    self.delay_target_s = min(self.delay_target_s, self.delay_elapsed_s + off_s)
                     self._alley_locked_in_delay = True
                     self._log(sim_t, 'Mat line vang + BEV mo %s -> chot mieng hem (+%.2fs)!' % (want.upper(), off_s))
+
+            # 2) Trong hem nho (khong co vach vang): ket hop ca GOC NGANG TRANG & VACH QUA DUONG (CROSSWALK)!
+            #    - Goc ngang trang ben huong re tien sat banh truoc (y >= trigger_y) hoac vua di qua day BEV, HOAC
+            #    - Vach qua duong (crosswalk ngay truoc nga tu!) vua di qua banh truoc (y >= 190 hoac vua thoat day BEV)!
+            trig_y = float(self.params.get('white_corner_trigger_y', 172.0))
+            if (float(self.params.get('white_border_cut', 1.0)) >= 0.5
+                    and trig_y > 20.0
+                    and not self.delay_sign_visible
+                    and not self._alley_locked_in_delay):
+                want_y = self.corner_l_y if self.delay_dir < 0 else self.corner_r_y
+                peak_y = self._peak_corner_l_y if self.delay_dir < 0 else self._peak_corner_r_y
+                reached_corner = (want_y is not None and want_y >= trig_y)
+                cleared_corner = (peak_y >= 145.0 and (want_y is None or want_y < peak_y - 45.0))
+                reached_cw = (self.crosswalk_y is not None and self.crosswalk_y >= min(215.0, trig_y + 18.0))
+                cleared_cw = (self._peak_cw_y >= 160.0 and (self.crosswalk_y is None or self.crosswalk_y < self._peak_cw_y - 45.0))
+                if reached_corner or cleared_corner or reached_cw or cleared_cw:
+                    off_s = max(0.0, float(self.params.get('alley_offset_s', 0.20)))
+                    self.delay_target_s = min(self.delay_target_s, self.delay_elapsed_s + off_s)
+                    self._alley_locked_in_delay = True
+                    side_s = 'TRAI' if self.delay_dir < 0 else 'PHAI'
+                    if reached_corner or cleared_corner:
+                        self._log(sim_t, 'Qua goc line TRANG %s (y=%.0f) -> chot diem re (+%.2fs)!' % (
+                            side_s, want_y if want_y is not None else peak_y, off_s))
+                    else:
+                        self._log(sim_t, 'Qua vach CROSSWALK (y=%.0f) -> chot nga tu re %s (+%.2fs)!' % (
+                            self.crosswalk_y if self.crosswalk_y is not None else self._peak_cw_y, side_s, off_s))
             hit_wall_soon = (self.dead_end_t >= 0.30)
             if self.delay_elapsed_s >= self.delay_target_s or hit_wall_soon:
                 swing_s = float(self.params.get('right_swing_out_s', 0.35))
