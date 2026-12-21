@@ -108,7 +108,7 @@ def test_fsm_see_sense_decide():
     #    Only enters DELAY_TURN_RIGHT after sign is truly gone (>= 0.22s), runs FULL right_turn_delay_s,
     #    and runs FULL turn_duration_s (>90 deg, never cut short by aligned_ahead!).
     ctrl.reset()
-    ctrl.update_params({'right_turn_delay_s': 0.50, 'right_swing_out_s': 0.0, 'sign_exec_h': 26.0, 'turn_duration_s': 0.60})
+    ctrl.update_params({'right_turn_delay_s': 0.50, 'right_swing_out_s': 0.0, 'alley_align_frac': 1.0, 'sign_exec_h': 26.0, 'turn_duration_s': 0.60})
     tr_big = [{'class_id': 3, 'class_name': 'sign_turn_right', 'conf': 0.9, 'h': 65.0, 'cx': 275.0}]
     ctrl.step(road_str, tr_big, 0.1, 2.0, ran_yolo=True)
     o = ctrl.step(road_str, tr_big, 0.1, 2.1, ran_yolo=True)
@@ -156,7 +156,7 @@ def test_fsm_see_sense_decide():
 
     # 7. Loc bien BEN PHAI + uu tien bien gan (tranh NO_ENTRY nho o xa) + tra thang sau cua >90 deg
     ctrl.reset()
-    ctrl.update_params({'sign_min_x_frac': 0.50, 'left_turn_delay_s': 0.30, 'turn_duration_s': 0.60, 'post_turn_reverse_s': 0.0})
+    ctrl.update_params({'sign_min_x_frac': 0.50, 'left_turn_delay_s': 0.30, 'turn_duration_s': 0.60, 'alley_align_frac': 1.0, 'post_turn_reverse_s': 0.0})
     # Bien o ben TRAI (cx=80 < 160) PHAI bi bo qua!
     left_side = [{'class_id': 2, 'class_name': 'sign_turn_left', 'conf': 0.95, 'h': 45.0, 'cx': 80.0}]
     ctrl.step(road_str, left_side, 0.1, 6.0, ran_yolo=True)
@@ -246,7 +246,7 @@ def test_fsm_see_sense_decide():
     # 12. Tu dong LUI QUET BIEN sau khi cua (POST_TURN_REVERSE):
     # 12a. Khong thay bien -> Phanh (<0) -> Neutral (0) -> Lui (<0) -> Dung quet (0) -> LANE_FOLLOW!
     ctrl.reset()
-    ctrl.update_params({'left_turn_delay_s': 0.0, 'turn_duration_s': 0.40, 'post_turn_reverse_s': 0.40, 'post_turn_scan_s': 0.20})
+    ctrl.update_params({'left_turn_delay_s': 0.0, 'turn_duration_s': 0.40, 'alley_align_frac': 1.0, 'post_turn_reverse_s': 0.40, 'post_turn_scan_s': 0.20})
     tl2 = [{'class_id': 2, 'class_name': 'sign_turn_left', 'conf': 0.9, 'h': 40.0, 'cx': 270.0}]
     ctrl.step(road_str, tl2, 0.1, 13.0, ran_yolo=True)
     ctrl.step(road_str, tl2, 0.1, 13.1, ran_yolo=True)
@@ -265,6 +265,38 @@ def test_fsm_see_sense_decide():
     ctrl.step(road_str, tr_found, 0.10, 13.99, ran_yolo=True)
     o = ctrl.step(road_str, tr_found, 0.10, 14.09, ran_yolo=True)
     assert o['mode'] == 'ARM_TURN_RIGHT' and o['latched_sign'] == 'sign_turn_right'
+
+    # 13. Bam vach VANG giua duong (YELLOW_FOLLOW) + Mat line vang chot mieng hem + Bat truc hem som!
+    import cv2  # noqa: E402
+    ctrl.reset()
+    ctrl.update_params({'left_turn_delay_s': 1.50, 'alley_offset_s': 0.15, 'turn_duration_s': 1.0, 'alley_align_frac': 0.60})
+    road_wide = np.full((64, 128), 4.0, dtype=np.float32)
+    # 13a. Tao anh duong den voi vach vang dut lech sang PHAI (x=195) -> xe PHAI bam YELLOW_FOLLOW va danh lai PHAI (>0)!
+    img_yel_r = np.full((240, 320, 3), (18, 18, 18), dtype=np.uint8)
+    for yk in range(95, 232, 26):
+        cv2.rectangle(img_yel_r, (190, yk), (202, yk + 16), (20, 225, 235), -1)
+    o = ctrl.step(road_wide, [], 0.10, 15.0, ran_yolo=True, frame_bgr=img_yel_r)
+    assert o['mode'] == 'YELLOW_FOLLOW' and o['steer'] > 0.08, 'Must follow yellow centerline right: %s' % o
+
+    # 13b. Khoa bien sign_turn_left khi dang bam line vang -> qua bien -> vao DELAY_TURN_LEFT (1.50s) ->
+    #      line vang BIEN MAT tai mieng hem + BEV mo nhanh TRAI -> tu dong chot mieng hem & TURN_LEFT sau ~0.15s!
+    tl_a = [{'class_id': 2, 'class_name': 'sign_turn_left', 'conf': 0.9, 'h': 38.0, 'cx': 270.0}]
+    ctrl.step(road_wide, tl_a, 0.10, 15.1, ran_yolo=True, frame_bgr=img_yel_r)
+    ctrl.step(road_wide, tl_a, 0.10, 15.2, ran_yolo=True, frame_bgr=img_yel_r)
+    ctrl.step(road_wide, [], 0.12, 15.32, ran_yolo=True, frame_bgr=img_yel_r)
+    o = ctrl.step(road_wide, [], 0.12, 15.44, ran_yolo=True, frame_bgr=img_yel_r)
+    assert o['mode'] == 'DELAY_TURN_LEFT'
+    # Den mieng hem: vach vang bien mat (nen den tron) + BEV mo ben TRAI!
+    img_no_yel = np.full((240, 320, 3), (18, 18, 18), dtype=np.uint8)
+    road_alley_l = _make_road_logits(True, False, True)
+    for k in range(5):
+        o = ctrl.step(road_alley_l, [], 0.10, 15.54 + k * 0.10, ran_yolo=True, frame_bgr=img_no_yel)
+    assert o['mode'] == 'TURN_LEFT', 'Yellow-line break + left opening must trigger TURN_LEFT early (not wait 1.5s): %s' % o['mode']
+
+    # 13c. Trong luc dang TURN_LEFT (>= 60% cua 1.0s = 0.6s), BEV thay hem thang giua -> thoat som bam giua hem!
+    for k in range(8):
+        o = ctrl.step(road_str, [], 0.10, 16.1 + k * 0.10, ran_yolo=True, frame_bgr=img_no_yel)
+    assert o['mode'] == 'LANE_FOLLOW', 'Closed-loop alley align should exit turn cleanly into narrow alley: %s' % o['mode']
     print('[OK] test_fsm_see_sense_decide')
 
 

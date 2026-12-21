@@ -379,6 +379,7 @@ class SmartCityEngine(object):
         ctrl_out = self.ctrl.step(
             road_logits, self._last_see_dets, dt, sim_t,
             ran_yolo=ran_yolo, lidar_state=lidar_state, dark_zone=dark_zone,
+            frame_bgr=lane_bgr,
         )
         self._last_ctrl = ctrl_out
 
@@ -513,10 +514,13 @@ class SmartCityEngine(object):
         panel2 = np.zeros((ph, pw, 3), dtype=np.uint8)
         if self.ctrl.debug_road_bev is not None:
             panel2[self.ctrl.debug_road_bev > 0] = (28, 125, 32)
+        if self.ctrl.debug_yellow_bev is not None:
+            panel2[self.ctrl.debug_yellow_bev > 0] = (0, 235, 255)
         cv2.line(panel2, (pw // 2, 0), (pw // 2, ph), (70, 70, 70), 1)
         if len(self.ctrl.debug_bev_pts) >= 2:
             pts = np.array([[int(p[0]), int(p[1])] for p in self.ctrl.debug_bev_pts], np.int32)
-            cv2.polylines(panel2, [pts], False, (0, 220, 255), 2)
+            path_col = (255, 255, 0) if self.ctrl.yellow_active else (0, 220, 255)
+            cv2.polylines(panel2, [pts], False, path_col, 2)
         if self.ctrl.debug_target is not None:
             cv2.circle(panel2, (int(self.ctrl.debug_target[0]), int(self.ctrl.debug_target[1])),
                        6, (255, 80, 255), -1)
@@ -540,9 +544,10 @@ class SmartCityEngine(object):
         )
         cv2.putText(panel2, 'LATCH: %s' % latch_txt, (8, 42),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.44, (120, 255, 160), 1, cv2.LINE_AA)
-        cv2.putText(panel2, 'OPEN L=%.2f F=%.2f R=%.2f d=%.0f' % (
-            op['left'], op['fwd'], op['right'], op.get('fwd_depth', 0.0)),
-            (8, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (215, 225, 235), 1, cv2.LINE_AA)
+        yel_tag = 'YEL=OK' if self.ctrl.yellow_active else ('YEL=MAT' if self.ctrl.yellow_seen_rem_s > 0.0 else 'YEL=--')
+        cv2.putText(panel2, 'OPEN L=%.2f F=%.2f R=%.2f d=%.0f | %s' % (
+            op['left'], op['fwd'], op['right'], op.get('fwd_depth', 0.0), yel_tag),
+            (8, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (215, 225, 235), 1, cv2.LINE_AA)
 
         body = np.hstack([panel1, panel2])
         bar_col = (24, 90, 32) if self.armed else (35, 35, 45)

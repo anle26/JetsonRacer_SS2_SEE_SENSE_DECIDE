@@ -39,6 +39,7 @@ class SmartCityController(object):
 
         self.roi_y0 = int(round(PROC_H * float(roi_top)))
         M_bev = build_warp(PROC_W, PROC_H, warp_src, float(warp_margin))
+        self.M_bev = M_bev
         roi_h = float(PROC_H - self.roi_y0)
         S_seg = np.array(
             [[float(PROC_W) / float(SEG_W), 0.0, 0.0],
@@ -47,6 +48,7 @@ class SmartCityController(object):
             dtype=np.float64,
         )
         self.M_seg = M_bev.dot(S_seg)
+        self._k_yel_dil = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
         self.bev_visible = cv2.warpPerspective(
             np.ones((SEG_H, SEG_W), dtype=np.uint8),
             self.M_seg, (PROC_W, PROC_H), flags=cv2.INTER_NEAREST,
@@ -94,6 +96,10 @@ class SmartCityController(object):
             'post_turn_scan_s': 0.25,    # Dung em sau khi lui de YOLO quet 2-3 frame ro net
             'post_turn_align_s': 1.15,
             'bev_auto_turn_depth': 130.0,  # BEV tu doan cua khi phia truoc cut & khong co bien (0 = tat)
+            'yellow_follow': 1.0,          # 1.0 = bam thang theo vach vang dut giua vong ngoai sa ban chinh thuc
+            'yellow_alley_trigger': 1.0,   # 1.0 = mat line vang + BEV mo hem -> chot dung mieng hem de re vao
+            'alley_offset_s': 0.20,        # Tre nhich thang ngan sau khi mat line vang tai mieng hem roi be lai
+            'alley_align_frac': 0.62,      # Tu 62% thoi gian cua: neu BEV thay hem thang giua -> thoat cua som bam hem
             'stop_hold_s': 3.2,
             'stop_cooldown_s': 6.0,
             'speed_limit_duration_s': 8.0,
@@ -138,11 +144,16 @@ class SmartCityController(object):
         self.delay_sign_visible = False
         self.delay_elapsed_s = 0.0
         self.delay_target_s = 0.0
+        self._alley_locked_in_delay = False
         self.swing_sign = None
         self.swing_elapsed_s = 0.0
         self.swing_target_s = 0.0
         self.reverse_elapsed_s = 0.0
         self.reverse_target_s = 0.0
+        self._turn_align_t = 0.0
+        self.yellow_seen_rem_s = 0.0
+        self.yellow_gap_t = 0.0
+        self.yellow_active = False
         self.stop_elapsed_s = 0.0
         self.stop_cooldown_s = 0.0
         self.red_missing_t = 0.0
@@ -154,6 +165,7 @@ class SmartCityController(object):
         self.event_log = []
         self.signs_obeyed = []
         self.debug_road_bev = None
+        self.debug_yellow_bev = None
         self.debug_bev_pts = []
         self.debug_target = None
         self.debug_open = {'left': 0.0, 'fwd': 0.0, 'right': 0.0, 'fwd_depth': 0.0}
@@ -297,6 +309,75 @@ class SmartCityController(object):
                 return True
         return False
 
+    def _extract_yellow_centerline(self, frame_bgr, ego_road):
+        """Tach vach VANG dut giua duong tren sa ban chinh thuc -> chieu len BEV & noi suy duong tam.
+
+        Chi lay pixel vang nam BEN TRONG mat duong (loai 100% do vat vang ngoai duong/den vang).
+        Tra ve `(yellow_bev_mask, yellow_path_pts, total_px, near_px)`.
+        """
+        if frame_bgr is None or float(self.params.get('yellow_follow', 1.0)) < 0.5:
+            return None, [], 0, 0
+        if frame_bgr.shape[1] != PROC_W or frame_bgr.shape[0] != PROC_H:
+            bgr = cv2.resize(frame_bgr, (PROC_W, PROC_H), interpolation=cv2.INTER_AREA)
+        else:
+            bgr = frame_bgr
+        roi = bgr[self.roi_y0:, :]
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        b = roi[:, :, 0].astype(np.int16)
+        g = roi[:, :, 1].astype(np.int16)
+        r = roi[:, :, 2].astype(np.int16)
+        # Mau vang thuan tren nen den: H=14..42, S>=75, V>=90 va R,G vuot troi B (0% nham do/xanh/trang!)
+        ym = (
+            (hsv[:, :, 0] >= 14) & (hsv[:, :, 0] <= 42)
+            & (hsv[:, :, 1] >= 75) & (hsv[:, :, 2] >= 90)
+            & ((r - b) >= 30) & ((g - b) >= 25)
+        ).astype(np.uint8)
+        full_y = np.zeros((PROC_H, PROC_W), dtype=np.uint8)
+        full_y[self.roi_y0:, :] = ym
+        y_bev = cv2.warpPerspective(full_y, self.M_bev, (PROC_W, PROC_H), flags=cv2.INTER_NEAREST)
+        if ego_road is not None:
+            allow = cv2.dilate(ego_road, self._k_yel_dil, iterations=1)
+            y_bev = y_bev & allow
+
+        total_px = int(y_bev[16:236, :].sum())
+        near_px = int(y_bev[105:236, :].sum())
+        if total_px < 35:
+            return y_bev, [], total_px, near_px
+
+        # Lay mau cac dai ngang 12px tu duoi len tren de noi cac net vang dut doan
+        raw_pts = []
+        for yb in range(PROC_H - 12, 18, -12):
+            band = y_bev[max(0, yb - 6):min(PROC_H, yb + 6), :]
+            xs = np.nonzero(band)[1]
+            if len(xs) >= 6:
+                raw_pts.append((float(np.median(xs)), float(yb)))
+        if len(raw_pts) < 2:
+            return y_bev, [], total_px, near_px
+
+        # Loc diem nhieu ngang qua xa duong line chinh
+        filt = [raw_pts[0]]
+        for pt in raw_pts[1:]:
+            if abs(pt[0] - filt[-1][0]) <= 70.0:
+                filt.append(pt)
+        if len(filt) < 2:
+            return y_bev, [], total_px, near_px
+
+        ys = np.array([p[1] for p in filt], dtype=np.float64)
+        xs = np.array([p[0] for p in filt], dtype=np.float64)
+        y_span = float(ys.max() - ys.min())
+        deg = 2 if (len(filt) >= 4 and y_span >= 65.0) else 1
+        co = np.polyfit(ys, xs, deg)
+        y_top = max(20.0, float(ys.min()) - 10.0)
+        y_bot = min(float(PROC_H - 12), float(ys.max()) + 12.0)
+        path = []
+        yv = y_bot
+        while yv >= y_top:
+            xv = float(np.polyval(co, yv))
+            xv = float(np.clip(xv, 8.0, PROC_W - 8.0))
+            path.append((xv, yv))
+            yv -= 10.0
+        return y_bev, path, total_px, near_px
+
     def _start_turn_delay(self, turn_dir, sign_name, delay_s, sim_t, openings, lidar_state):
         """Chuyen sang pha DI THANG THEM `delay_s` giay sau khi da di qua bien, roi moi mo cua / be lai re."""
         d = max(0.0, float(delay_s))
@@ -309,6 +390,7 @@ class SmartCityController(object):
         self.delay_sign = sign_name
         self.delay_elapsed_s = 0.0
         self.delay_target_s = d
+        self._alley_locked_in_delay = False
         self._log(sim_t, 'Da qua %s -> di thang them %.2fs roi re' % (sign_name, d))
         self.latched_sign = None
         self.latched_max_h = 0.0
@@ -330,6 +412,7 @@ class SmartCityController(object):
         self.turn_dir = int(turn_dir)
         self.last_turn_source = str(sign_name or '')
         self.turn_elapsed_s = 0.0
+        self._turn_align_t = 0.0
         self._bev_mem_l = 0.0
         self._bev_mem_r = 0.0
         self._auto_corner_dir = 0
@@ -607,6 +690,7 @@ class SmartCityController(object):
 
         auto_depth = float(self.params.get('bev_auto_turn_depth', 130.0))
         if (auto_depth <= 10.0
+                or self.yellow_active
                 or self.fsm_state != 'LANE_FOLLOW'
                 or self.latched_sign is not None
                 or self.post_turn_align_rem_s > 0.0
@@ -664,7 +748,7 @@ class SmartCityController(object):
             self._auto_corner_kind = ''
 
     def step(self, road_logits, yolo_dets, dt, sim_t, ran_yolo=True,
-             lidar_state=None, dark_zone=False):
+             lidar_state=None, dark_zone=False, frame_bgr=None):
         dt = max(1e-3, min(0.2, float(dt)))
         if road_logits is not None:
             road_bev = cv2.warpPerspective(
@@ -677,6 +761,19 @@ class SmartCityController(object):
         self.debug_road_bev = ego_road
         openings = self._measure_bev_openings(ego_road)
         self.debug_open = openings
+
+        # Tach vach VANG giua duong (sa ban chinh thuc) & phat hien khoang ngat vang tai mieng hem
+        y_bev, y_path, y_tot, y_near = self._extract_yellow_centerline(frame_bgr, ego_road)
+        self.debug_yellow_bev = y_bev
+        self.yellow_active = (len(y_path) >= 2)
+        if y_tot >= 45:
+            self.yellow_seen_rem_s = 2.2
+        else:
+            self.yellow_seen_rem_s = max(0.0, self.yellow_seen_rem_s - dt)
+        if self.yellow_seen_rem_s > 0.0 and y_near < 18:
+            self.yellow_gap_t += dt
+        else:
+            self.yellow_gap_t = 0.0
 
         self._update_sign_fsm(yolo_dets, openings, dt, sim_t, ran_yolo, lidar_state)
         if ego_road is not None:
@@ -738,6 +835,20 @@ class SmartCityController(object):
                 self.delay_elapsed_s = 0.0
             else:
                 self.delay_elapsed_s += dt
+            # Neu dang chay tren vong ngoai co vach VANG va vach VANG BIEN MAT dung luc BEV mo hem:
+            # -> Chot dung vi tri mieng hem, chi nhich them `alley_offset_s` (vd 0.20s) roi re ngay vao hem!
+            if (float(self.params.get('yellow_alley_trigger', 1.0)) >= 0.5
+                    and not self.delay_sign_visible
+                    and not self._alley_locked_in_delay
+                    and self.yellow_seen_rem_s > 0.0
+                    and self.yellow_gap_t >= 0.14):
+                want = 'left' if self.delay_dir < 0 else 'right'
+                if openings[want] >= 0.22:
+                    off_s = max(0.0, float(self.params.get('alley_offset_s', 0.20)))
+                    new_tgt = min(self.delay_target_s, self.delay_elapsed_s + off_s)
+                    self.delay_target_s = new_tgt
+                    self._alley_locked_in_delay = True
+                    self._log(sim_t, 'Mat line vang + BEV mo %s -> chot mieng hem (+%.2fs)!' % (want.upper(), off_s))
             hit_wall_soon = (self.dead_end_t >= 0.30)
             if self.delay_elapsed_s >= self.delay_target_s or hit_wall_soon:
                 swing_s = float(self.params.get('right_swing_out_s', 0.35))
@@ -753,9 +864,14 @@ class SmartCityController(object):
                     self._start_turn(self.delay_dir, self.delay_sign, sim_t, openings, lidar_state)
                     # Fall through ngay sang block TURN_LEFT/TURN_RIGHT o duoi trong cung frame nay!
             else:
-                # Giua thang on dinh o toc do deu `v_corner` de delay_s ty le thuan chinh xac voi quang duong!
+                # Giua thang on dinh theo vach vang (neu co) hoac BEV mat duong
                 steer = 0.0
-                if ego_road is not None:
+                if len(y_path) >= 2:
+                    self.debug_bev_pts = y_path
+                    tx = float(y_path[min(len(y_path) - 1, 6)][0])
+                    self.debug_target = (tx, float(y_path[min(len(y_path) - 1, 6)][1]))
+                    steer = float(np.clip(((tx - PROC_W * 0.5) / (PROC_W * 0.5)) * 0.65, -0.35, 0.35))
+                elif ego_road is not None:
                     path_d, _ = self._trace_lane_path(ego_road, half_lane_px=float(self.params['half_lane_px']), force_straight=True)
                     self.debug_bev_pts = path_d
                     if len(path_d) >= 2:
@@ -801,14 +917,28 @@ class SmartCityController(object):
         if self.fsm_state in ('TURN_LEFT', 'TURN_RIGHT'):
             self.turn_elapsed_s += dt
             t_max = float(self.params['turn_duration_s'])
-            # Luon quay DU 100% `turn_duration_s` (khong ngat som theo aligned_ahead!)
-            # de xe cua tron >90 deg vao cua gat, quet camera thay bien bao ke tiep, roi moi tra thang!
-            if self.turn_elapsed_s >= t_max:
+            align_frac = float(self.params.get('alley_align_frac', 0.62))
+            alley_aligned = False
+            if (align_frac < 0.99
+                    and self.turn_elapsed_s >= t_max * align_frac
+                    and ego_road is not None
+                    and openings['fwd'] >= 0.58
+                    and openings['fwd_depth'] >= 155.0):
+                p_chk, _ = self._trace_lane_path(ego_road, half_lane_px=float(self.params['half_lane_px']), force_straight=False)
+                if len(p_chk) >= 4 and abs(p_chk[3][0] - PROC_W * 0.5) <= 38.0:
+                    self._turn_align_t += dt
+                else:
+                    self._turn_align_t = 0.0
+                alley_aligned = (self._turn_align_t >= 0.14)
+            else:
+                self._turn_align_t = 0.0
+
+            if self.turn_elapsed_s >= t_max or alley_aligned:
                 self.last_turn_dir = self.turn_dir
                 self.turn_dir = 0
                 self._prev_steer = 0.0
                 rev_s = float(self.params.get('post_turn_reverse_s', 0.55))
-                if self.latched_sign is None and rev_s > 0.02:
+                if self.latched_sign is None and rev_s > 0.02 and not alley_aligned:
                     # Chua thay bien nao sau khi cua -> tu dong LUI THANG ngan de mo rong tam nhin & quet bien!
                     self._log(sim_t, 'Hoan tat %s -> chua thay bien, tu dong LUI %.2fs quet bien!' % (
                         self.fsm_state, rev_s))
@@ -817,8 +947,11 @@ class SmartCityController(object):
                     self.reverse_target_s = rev_s
                     self.sign_votes.clear()
                 else:
-                    self._log(sim_t, 'Hoan tat %s (%.2fs/%.2fs) -> tra thang & bam lan' % (
-                        self.fsm_state, self.turn_elapsed_s, t_max))
+                    msg_done = (
+                        'Bat truc hem thang sau %s (%.2fs/%.2fs) -> bam giua hem!'
+                        if alley_aligned else 'Hoan tat %s (%.2fs/%.2fs) -> tra thang & bam lan'
+                    )
+                    self._log(sim_t, msg_done % (self.fsm_state, self.turn_elapsed_s, t_max))
                     self.fsm_state = 'LANE_FOLLOW'
                     self.post_turn_align_rem_s = float(self.params.get('post_turn_align_s', 1.15))
                     self.turn_cooldown_s = 0.0 if self.latched_sign is not None else 0.35
@@ -909,8 +1042,15 @@ class SmartCityController(object):
             and (self.latched_sign in ('sign_go_straight', 'sign_turn_left', 'sign_turn_right', 'sign_no_entry')
                  or at_junction)
         )
-        half_lane_px = float(self.params['half_lane_px'])
-        path, dist = self._trace_lane_path(ego_road, half_lane_px=half_lane_px, force_straight=force_straight)
+        # Uu tien bam VACH VANG giua duong neu co (vong ngoai sa ban chinh thuc);
+        # khi vao hem trong / mat vach vang -> tu dong roi muot ve Pure Pursuit mat duong Model 1!
+        using_yellow = (len(y_path) >= 2)
+        if using_yellow:
+            path = y_path
+            dist = None
+        else:
+            half_lane_px = float(self.params['half_lane_px'])
+            path, dist = self._trace_lane_path(ego_road, half_lane_px=half_lane_px, force_straight=force_straight)
         self.debug_bev_pts = path
 
         if len(path) < 2:
@@ -995,7 +1135,9 @@ class SmartCityController(object):
         steer, thr, sev = self.sense.filter_command(steer, self._throttle, lidar_state, dark_zone=dark_zone)
         cte = float(np.clip((pts[0, 0] - PROC_W * 0.5) / (PROC_W * 0.5), -1.0, 1.0))
         mode = 'STRAIGHT_LOCK' if self.latched_sign == 'sign_go_straight' else (
-            'ARM_' + self.latched_sign.replace('sign_', '').upper() if self.latched_sign else 'LANE_FOLLOW'
+            'ARM_' + self.latched_sign.replace('sign_', '').upper() if self.latched_sign else (
+                'YELLOW_FOLLOW' if using_yellow else 'LANE_FOLLOW'
+            )
         )
         return {
             'found': True, 'cte': cte, 'steer': steer, 'throttle': thr,
