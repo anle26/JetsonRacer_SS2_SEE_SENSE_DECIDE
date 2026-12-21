@@ -344,9 +344,9 @@ class SeeYoloModel(object):
             return []
         h, w = bgr.shape[:2]
         padded, ratio, pad_x, pad_y = letterbox_bgr(bgr, self.input_size)
-        rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB)
-        blob = np.ascontiguousarray(
-            np.transpose(rgb.astype(np.float32) * (1.0 / 255.0), (2, 0, 1))[None, ...]
+        blob = cv2.dnn.blobFromImage(
+            padded, 1.0 / 255.0, (self.input_size, self.input_size),
+            swapRB=True, crop=False,
         )
 
         t0 = time.time()

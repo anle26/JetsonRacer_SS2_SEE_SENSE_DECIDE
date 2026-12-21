@@ -357,6 +357,30 @@ def test_fsm_see_sense_decide():
         o = ctrl.step(road_wide, [], 0.10, 19.44 + k * 0.10, ran_yolo=True, frame_bgr=alley_near_cw)
     assert ctrl.crosswalk_y is not None and ctrl.crosswalk_y >= 188.0
     assert o['mode'] == 'TURN_LEFT', 'Crosswalk before intersection must lock turn point: %s' % o['mode']
+
+    # 17. Hai bien cung xuat hien ben phai (1 bien gan duong o giua, 1 bien xa o lan ngoai):
+    # 17a. Cung tam gan (vd STRAIGHT cx=205 h=44 vs RIGHT cx=265 h=48) -> PHAI chon bien GAN DUONG O GIUA NHAT (STRAIGHT)!
+    ctrl.reset()
+    two_parallel = [
+        {'class_id': 3, 'class_name': 'sign_turn_right', 'conf': 0.90, 'h': 48.0, 'cx': 265.0, 'bbox': [245, 95, 285, 143]},
+        {'class_id': 4, 'class_name': 'sign_go_straight', 'conf': 0.85, 'h': 44.0, 'cx': 205.0, 'bbox': [187, 97, 223, 141]},
+    ]
+    ctrl.step(road_str, two_parallel, 0.10, 20.0, ran_yolo=True)
+    o = ctrl.step(road_str, two_parallel, 0.10, 20.1, ran_yolo=True)
+    assert o['latched_sign'] == 'sign_go_straight' and o['mode'] == 'STRAIGHT_LOCK', (
+        'Inner sign closest to center road must beat outer parallel-lane sign: %s' % o
+    )
+    # 17b. Bien nho xiu o nga tu phia xa (h=18, cx=185) vs bien lon ngay sat xe (h=58, cx=268) -> VAN chon bien gan (h=58)!
+    ctrl.reset()
+    near_vs_far = [
+        {'class_id': 4, 'class_name': 'sign_go_straight', 'conf': 0.85, 'h': 18.0, 'cx': 185.0, 'bbox': [178, 95, 192, 113]},
+        {'class_id': 3, 'class_name': 'sign_turn_right', 'conf': 0.90, 'h': 58.0, 'cx': 268.0, 'bbox': [243, 88, 293, 146]},
+    ]
+    ctrl.step(road_str, near_vs_far, 0.10, 20.5, ran_yolo=True)
+    o = ctrl.step(road_str, near_vs_far, 0.10, 20.6, ran_yolo=True)
+    assert o['latched_sign'] == 'sign_turn_right' and o['mode'] == 'ARM_TURN_RIGHT', (
+        'Close curb sign must still beat tiny far next-intersection sign: %s' % o
+    )
     print('[OK] test_fsm_see_sense_decide')
 
 

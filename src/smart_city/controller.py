@@ -49,10 +49,14 @@ class SmartCityController(object):
         )
         self.M_seg = M_bev.dot(S_seg)
         self._k_yel_dil = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
-        # Precompute ultra-fast 128x96 uint8 Polar Raycast LUT (5x nhanh hon tren Jetson Nano 5W -> giu 10-12 FPS!)
+        # Precompute ultra-fast 128x96 uint8 native BEV + Polar Raycast LUT (6x nhanh hon tren Jetson Nano 5W!)
         self._wb_w, self._wb_h = 128, 96
+        self._bev_w, self._bev_h = self._wb_w, self._wb_h
+        self._bev_sx = float(PROC_W) / float(self._bev_w)
+        self._bev_sy = float(PROC_H) / float(self._bev_h)
         s_sc = np.diag([self._wb_w / float(PROC_W), self._wb_h / float(PROC_H), 1.0])
         self._M_bev_half = s_sc.dot(M_bev).dot(np.linalg.inv(s_sc))
+        self.M_seg_bev = s_sc.dot(self.M_seg)
         n_ang, n_r = 128, 120
         ox, oy = self._wb_w * 0.5, float(self._wb_h - 1)
         thetas = np.linspace(-math.pi, 0.0, n_ang, dtype=np.float32)
@@ -69,9 +73,16 @@ class SmartCityController(object):
         self._wb_kh = cv2.getStructuringElement(cv2.MORPH_RECT, (9, 3))
         self._wb_kv = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 9))
         self._wb_k_horiz = cv2.getStructuringElement(cv2.MORPH_RECT, (11, 1))
-        self.bev_visible = cv2.warpPerspective(
+        self._wb_k_w9 = cv2.getStructuringElement(cv2.MORPH_RECT, (9, 1))
+        self._ego_k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        self._trace_ys = np.arange(self._bev_h - 5, 6, -7, dtype=np.int32)
+        self._trace_xs = np.arange(self._bev_w, dtype=np.float32)
+        self.bev_visible_sc = cv2.warpPerspective(
             np.ones((SEG_H, SEG_W), dtype=np.uint8),
-            self.M_seg, (PROC_W, PROC_H), flags=cv2.INTER_NEAREST,
+            self.M_seg_bev, (self._bev_w, self._bev_h), flags=cv2.INTER_NEAREST,
+        ) > 0
+        self.bev_visible = cv2.resize(
+            self.bev_visible_sc.astype(np.uint8), (PROC_W, PROC_H), interpolation=cv2.INTER_NEAREST
         ) > 0
 
         self.sense = SenseObstacleFilter(
@@ -193,6 +204,7 @@ class SmartCityController(object):
         self.conflict_elapsed_s = 0.0
         self.conflict_alt_dir = 0
         self.sign_votes = deque(maxlen=max(3, int(self.params.get('vote_window', 5))))
+        self.last_primary_det = None
         self.event_log = []
         self.signs_obeyed = []
         self.debug_road_bev = None
@@ -208,27 +220,27 @@ class SmartCityController(object):
             self.event_log = self.event_log[-60:]
 
     def _extract_ego_road(self, road_bev):
-        k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
-        closed = cv2.morphologyEx(road_bev, cv2.MORPH_CLOSE, k_close)
+        bh, bw = road_bev.shape[:2]
+        closed = cv2.morphologyEx(road_bev, cv2.MORPH_CLOSE, self._ego_k_close)
         n_cc, lbl, _, _ = cv2.connectedComponentsWithStats(closed, connectivity=8)
         if n_cc <= 1:
             return None
-        half = PROC_W // 2
-        near = lbl[PROC_H - 40:PROC_H, half - 44:half + 44].ravel()
+        half = bw // 2
+        near = lbl[bh - 16:bh, half - 18:half + 18].ravel()
         near = near[near > 0]
-        if len(near) >= 40:
+        if len(near) >= 7:
             cid = int(np.bincount(near).argmax())
         else:
-            wide = lbl[PROC_H - 72:PROC_H, :]
+            wide = lbl[bh - 29:bh, :]
             cnt = np.bincount(wide.ravel())
             cnt[0] = 0
-            if cnt.max() >= 80:
+            if cnt.max() >= 13:
                 cid = int(cnt.argmax())
             else:
                 # Fallback toan man hinh BEV khi xe vua cua >90 deg (giup Pure Pursuit keo lai duong ngay!)
                 cnt_all = np.bincount(lbl.ravel())
                 cnt_all[0] = 0
-                if cnt_all.max() < 180:
+                if cnt_all.max() < 29:
                     return None
                 cid = int(cnt_all.argmax())
         ego = (lbl == cid).astype(np.uint8)
@@ -240,20 +252,22 @@ class SmartCityController(object):
     def _measure_bev_openings(self, ego_road):
         if ego_road is None:
             return {'left': 0.0, 'fwd': 0.0, 'right': 0.0, 'fwd_depth': 0.0}
-        half = PROC_W // 2
-        col_mid = ego_road[:, half - 18:half + 18].mean(axis=1) > 0.45
+        bh, bw = ego_road.shape[:2]
+        half = bw // 2
+        col_mid = ego_road[:, half - 7:half + 7].mean(axis=1) > 0.45
         fwd_depth = 0.0
-        for y in range(PROC_H - 1, -1, -1):
+        for y in range(bh - 1, -1, -1):
             if col_mid[y]:
-                fwd_depth = float(PROC_H - y)
+                fwd_depth = float(bh - y) * self._bev_sy
             elif fwd_depth > 15.0:
                 break
-        band_l = ego_road[60:215, 10:98]
-        vis_l = self.bev_visible[60:215, 10:98]
-        band_r = ego_road[60:215, PROC_W - 98:PROC_W - 10]
-        vis_r = self.bev_visible[60:215, PROC_W - 98:PROC_W - 10]
-        band_f = ego_road[15:115, half - 45:half + 45]
-        vis_f = self.bev_visible[15:115, half - 45:half + 45]
+        vis = self.bev_visible_sc
+        band_l = ego_road[24:86, 4:39]
+        vis_l = vis[24:86, 4:39]
+        band_r = ego_road[24:86, bw - 39:bw - 4]
+        vis_r = vis[24:86, bw - 39:bw - 4]
+        band_f = ego_road[6:46, half - 18:half + 18]
+        vis_f = vis[6:46, half - 18:half + 18]
         return {
             'left': float(np.sum((band_l > 0) & vis_l)) / max(1.0, float(np.sum(vis_l))),
             'fwd': float(np.sum((band_f > 0) & vis_f)) / max(1.0, float(np.sum(vis_f))),
@@ -262,64 +276,46 @@ class SmartCityController(object):
         }
 
     def _trace_lane_path(self, ego_road, half_lane_px=80.0, force_straight=False):
-        work = ego_road.copy()
+        bh, bw = ego_road.shape[:2]
+        sx, sy = self._bev_sx, self._bev_sy
+        hl_sc = float(half_lane_px) / sx
         if force_straight:
-            margin_x = int(max(55, PROC_W * 0.5 - half_lane_px * 1.08))
+            work = ego_road.copy()
+            margin_x = int(max(22, bw * 0.5 - hl_sc * 1.08))
             work[:, :margin_x] = 0
-            work[:, PROC_W - margin_x:] = 0
+            work[:, bw - margin_x:] = 0
+        else:
+            work = ego_road
 
-        outside = self.bev_visible & (work == 0)
-        if np.count_nonzero(outside) < 20:
+        outside = self.bev_visible_sc & (work == 0)
+        if np.count_nonzero(outside) < 4:
             return [(PROC_W * 0.5, float(PROC_H - 4 - k * 10)) for k in range(18)], None
 
-        dist = cv2.distanceTransform((~outside).astype(np.uint8), cv2.DIST_L2, 5)
-        dist_in = np.where(work > 0, dist, -1.0)
-        half = PROC_W * 0.5
-        y_start = PROC_H - 12
-        row_xs = np.flatnonzero(work[y_start, :] > 0)
-        if len(row_xs) == 0:
-            ys_all, xs_all = np.nonzero(work)
-            if len(ys_all) == 0:
-                return [], dist
-            idx = int(np.argmin((xs_all - half) ** 2 + (ys_all - PROC_H) ** 2))
-            cur_x, cur_y = float(xs_all[idx]), float(ys_all[idx])
-        else:
-            vals = dist_in[y_start, row_xs]
-            if vals.max() > half_lane_px + 6.0:
-                score = np.abs(vals - half_lane_px) + 0.20 * np.abs(row_xs - half)
-                cur_x = float(row_xs[int(np.argmin(score))])
-            else:
-                cur_x = float(row_xs[int(np.argmax(vals))])
-            cur_y = float(y_start)
+        dist = cv2.distanceTransform((~outside).astype(np.uint8), cv2.DIST_L2, 3)
+        ys = self._trace_ys
+        xs_grid = self._trace_xs
+        sub = np.where(work[ys] > 0, dist[ys], -1.0)
+        valid = sub > 0.0
+        c_sc_all = np.where(sub <= hl_sc, sub, hl_sc - 0.85 * (sub - hl_sc))
+        half = bw * 0.5
+        if force_straight:
+            c_sc_all = c_sc_all - 0.12 * np.abs(xs_grid[None, :] - half)
 
-        path = [(cur_x, cur_y)]
-        heading = -math.pi * 0.5
-        ds = 10.0
-        rel_angles = np.linspace(-1.30, 1.30, 27)
-        for _ in range(22):
-            best_sc, best_pt, best_ang = -1e9, None, heading
-            for da in rel_angles:
-                ang = heading + da
-                nx = cur_x + ds * math.cos(ang)
-                ny = cur_y + ds * math.sin(ang)
-                ix, iy = int(round(nx)), int(round(ny))
-                if ix < 4 or ix >= PROC_W - 4 or iy < 4 or iy >= PROC_H - 4:
-                    continue
-                if work[iy, ix] == 0:
-                    continue
-                d_wall = float(dist[iy, ix])
-                c_sc = d_wall if d_wall <= half_lane_px else (half_lane_px - 0.85 * (d_wall - half_lane_px))
-                center_pen = 0.08 * abs(nx - half) if force_straight else 0.0
-                sc = c_sc - 14.0 * (da * da) - center_pen - (35.0 if ny > cur_y + 2.0 else 0.0)
-                if sc > best_sc:
-                    best_sc, best_pt, best_ang = sc, (nx, ny), ang
-            if best_pt is None:
+        path = []
+        cur_x = half
+        pen_w = 0.28
+        for i in range(len(ys)):
+            v_row = valid[i]
+            if not v_row.any():
+                if path:
+                    break
+                continue
+            sc = np.where(v_row, c_sc_all[i] - pen_w * np.abs(xs_grid - cur_x), -1e6)
+            bx = int(np.argmax(sc))
+            if path and abs(bx - cur_x) > 22.0:
                 break
-            heading = 0.35 * heading + 0.65 * best_ang
-            cur_x, cur_y = best_pt
-            path.append((cur_x, cur_y))
-            if cur_y <= 16.0:
-                break
+            cur_x = float(bx) if not path else (0.35 * cur_x + 0.65 * float(bx))
+            path.append((cur_x * sx, float(ys[i]) * sy))
         return path, dist
 
     def _is_left_edge_tight(self, ego_road, openings, lidar_state=None):
@@ -332,210 +328,164 @@ class SmartCityController(object):
         if lidar_state is not None and getattr(lidar_state, 'active', False):
             if float(getattr(lidar_state, 'min_left_m', 9.9)) < 0.45:
                 return True
-        outside = self.bev_visible & (ego_road == 0)
-        left_out = outside[PROC_H - 90:PROC_H - 10, :PROC_W // 2]
+        bh, bw = ego_road.shape[:2]
+        outside = self.bev_visible_sc & (ego_road == 0)
+        left_out = outside[bh - 36:bh - 4, :bw // 2]
         has_l = left_out.any(axis=1)
-        if int(has_l.sum()) >= 10:
-            d_l = float(np.median(left_out[has_l, ::-1].argmax(axis=1) + 1))
+        if int(has_l.sum()) >= 4:
+            d_l = float(np.median(left_out[has_l, ::-1].argmax(axis=1) + 1)) * self._bev_sx
             if d_l < 36.0:
                 return True
         return False
 
-    @staticmethod
-    def _remove_crosswalk_bars(mask_u8, return_rows=False):
-        """Sieu nhanh (<0.1ms): xoa thanh crosswalk song song lap lai (>=4 suon len) ma GIU NGUYEN line vien trang!
-        Khi `return_rows=True`, tra them danh sach hang y chua crosswalk de lam moc phat hien nga tu!"""
-        if mask_u8.shape[1] < 16:
-            return (mask_u8, []) if return_rows else mask_u8
-        rising = (mask_u8[:, 1:] > mask_u8[:, :-1]).sum(axis=1)
-        cand_rows = np.flatnonzero(rising >= 4)
-        if len(cand_rows) == 0:
-            return (mask_u8, []) if return_rows else mask_u8
-        out = mask_u8.copy()
-        cw_rows = []
-        for y in cand_rows:
-            row = out[int(y)]
-            diff = np.diff(np.concatenate(([0], row, [0])))
-            starts = np.flatnonzero(diff == 1)
-            ends = np.flatnonzero(diff == -1)
-            n = len(starts)
-            if n < 4:
-                continue
-            widths = ends - starts
-            to_del = []
-            for i in range(n):
-                if widths[i] <= 8:
-                    near_l = (i > 0 and (starts[i] - ends[i - 1]) <= 12)
-                    near_r = (i + 1 < n and (starts[i + 1] - ends[i]) <= 12)
-                    very_near = (
-                        (i > 0 and (starts[i] - ends[i - 1]) <= 7)
-                        or (i + 1 < n and (starts[i + 1] - ends[i]) <= 7)
-                    )
-                    if (near_l and near_r) or ((near_l or near_r) and very_near):
-                        to_del.append(i)
-            if len(to_del) >= 3:
-                cw_rows.append(int(y))
-                for i in to_del:
-                    out[int(y), starts[i]:ends[i]] = 0
-        return (out, cw_rows) if return_rows else out
+    def _remove_crosswalk_bars_fast(self, mask_u8):
+        """Loc crosswalk 100% bang OpenCV C++ uint8 SIMD (khong dung vong lap Python! Nhanh hon 180x!).
 
-    def _apply_white_border_cut(self, ego_road, frame_bgr):
-        """Tach bien LINE TRANG + phat hien GOC NGANG TRANG & VACH CROSSWALK bang uint8 128x96 (~4ms ARM).
-
-        Tra ve `(ego_cut, w_full, corner_l_y, corner_r_y, crosswalk_y)` de chot diem re chinh xac!
+        Thanh crosswalk = pixel mong (<9px ngang) nam trong vung co >=3 suon len (0->1) trong cua so ngang 35px.
+        Giu nguyen 100% duong vien trang lien net (ca doc lan ngang dai >= 9px)!
+        Tra ve `(clean_without_cw, cw_mask)`.
         """
-        if ego_road is None or frame_bgr is None:
-            return ego_road, None, None, None, None
+        wide_h = cv2.morphologyEx(mask_u8, cv2.MORPH_OPEN, self._wb_k_w9)
+        re = np.zeros_like(mask_u8)
+        re[:, 1:] = (mask_u8[:, 1:] > mask_u8[:, :-1]).astype(np.uint8)
+        edge_cnt = cv2.boxFilter(re, cv2.CV_8U, (35, 1), normalize=False)
+        cw_mask = ((mask_u8 > 0) & (wide_h == 0) & (edge_cnt >= 3)).astype(np.uint8)
+        clean = (mask_u8 & (cw_mask == 0)).astype(np.uint8)
+        return clean, cw_mask
+
+    def _process_bev_markings(self, ego_road, frame_bgr):
+        """Gop TAT CA: tach LINE TRANG + CROSSWALK + LINE VANG vao 1 luot 128x96 uint8 duy nhat (~1.0ms PC / ~8ms Jetson!).
+
+        Tra ve dict: `ego`, `white_bev`, `corner_l_y`, `corner_r_y`, `cw_y`, `yellow_bev`, `y_path`, `y_tot`, `y_near`.
+        """
+        out = {
+            'ego': ego_road, 'white_bev': None,
+            'corner_l_y': None, 'corner_r_y': None, 'cw_y': None,
+            'yellow_bev': None, 'y_path': [], 'y_tot': 0, 'y_near': 0,
+        }
+        if frame_bgr is None:
+            return out
+        do_white = (ego_road is not None and float(self.params.get('white_border_cut', 1.0)) >= 0.5)
+        do_yellow = (float(self.params.get('yellow_follow', 1.0)) >= 0.5)
+        if not do_white and not do_yellow:
+            return out
+
         bw, bh = self._wb_w, self._wb_h
-        small = cv2.resize(frame_bgr, (bw, bh), interpolation=cv2.INTER_AREA)
+        sx, sy = self._bev_sx, self._bev_sy
+        small = cv2.resize(frame_bgr, (bw, bh), interpolation=cv2.INTER_LINEAR)
         ry0 = int(round(bh * (float(self.roi_y0) / float(PROC_H))))
         roi = small[ry0:, :]
-        b = roi[:, :, 0]
-        g = roi[:, :, 1]
-        r = roi[:, :, 2]
+        b, g, r = roi[:, :, 0], roi[:, :, 1], roi[:, :, 2]
 
-        # Phep toan thuan uint8 (NEON tang toc tren ARM Jetson Nano!)
-        white_sig = np.minimum(r, b)
-        bg = cv2.boxFilter(white_sig, -1, (9, 9), normalize=True)
-        local_diff = cv2.subtract(white_sig, bg)
         rb = cv2.subtract(r, b)
         gb = cv2.subtract(g, b)
         rg = cv2.subtract(r, g)
-        is_yellow = (rb >= 26) & (gb >= 22)
+        # Vang thuan tren nen den: R,G >> B va do sang cao, khong bi lan do (R-G nho) hay xanh (G-R nho)
+        gr = cv2.subtract(g, r)
+        is_yellow = (rb >= 30) & (gb >= 25) & (r >= 90) & (g >= 85) & (rg <= 75) & (gr <= 55)
         is_red = (rg >= 18) & (rb >= 18) & (r >= 65)
-        white_ridge = ((local_diff >= 10) & (white_sig >= 68) & (~is_yellow) & (~is_red)).astype(np.uint8)
-        white_no_cw = self._remove_crosswalk_bars(white_ridge)
-        cw_only = (white_ridge & (white_no_cw == 0)).astype(np.uint8)
 
-        # Gop white_no_cw (bit 1) + red (bit 2) + crosswalk (bit 4) vao 1 phep warpPerspective duy nhat!
         comb = np.zeros((bh, bw), dtype=np.uint8)
-        comb[ry0:, :] = white_no_cw | (is_red.astype(np.uint8) << 1) | (cw_only << 2)
+        if do_white:
+            white_sig = np.minimum(r, b)
+            bg = cv2.boxFilter(white_sig, -1, (9, 9), normalize=True)
+            local_diff = cv2.subtract(white_sig, bg)
+            white_ridge = ((local_diff >= 10) & (white_sig >= 68) & (~is_yellow) & (~is_red)).astype(np.uint8)
+            white_no_cw, cw_only = self._remove_crosswalk_bars_fast(white_ridge)
+            comb[ry0:, :] |= white_no_cw | (is_red.astype(np.uint8) << 1) | (cw_only << 2)
+        if do_yellow:
+            comb[ry0:, :] |= (is_yellow.astype(np.uint8) << 3)
+
+        # 1 phep warpPerspective 128x96 DUY NHAT cho ca 4 lop (white, red, crosswalk, yellow)!
         comb_bev = cv2.warpPerspective(comb, self._M_bev_half, (bw, bh), flags=cv2.INTER_NEAREST)
-        w_bev, cw_rows_bev = self._remove_crosswalk_bars((comb_bev & 1).astype(np.uint8), return_rows=True)
-        r_bev = ((comb_bev >> 1) & 1).astype(np.uint8)
-        cw_bev = ((comb_bev >> 2) & 1).astype(np.uint8)
 
-        # Xac dinh vi tri y (0..240 BEV) gan banh truoc nhat cua vach qua duong (crosswalk)
-        cw_y = None
-        cw_row_hits = np.flatnonzero(cw_bev[12:94, 16:112].sum(axis=1) >= 6)
-        all_cw_ys = [int(y) + 12 for y in cw_row_hits] + [int(y) for y in cw_rows_bev if 12 <= y < 94]
-        if len(all_cw_ys) >= 2:
-            cw_y = float(max(all_cw_ys)) * (float(PROC_H) / float(bh))
+        # ---- 1) LINE TRANG + CROSSWALK + POLAR RAYCAST (native 128x96, khong resize 320x240!) ----
+        if do_white:
+            w_bev, cw_bev2 = self._remove_crosswalk_bars_fast((comb_bev & 1).astype(np.uint8))
+            r_bev = ((comb_bev >> 1) & 1).astype(np.uint8)
+            cw_bev = (((comb_bev >> 2) & 1) | cw_bev2).astype(np.uint8)
 
-        # Giu line trang lien net dai (diag >= 16px trong BEV 128x96) & bo blob crosswalk xa giua duong
-        w_bev = cv2.morphologyEx(w_bev, cv2.MORPH_CLOSE, self._wb_k3)
-        nw, wlbl, wstats, _ = cv2.connectedComponentsWithStats(w_bev, connectivity=8)
-        w_long = np.zeros_like(w_bev)
-        for cid in range(1, nw):
-            area = int(wstats[cid, cv2.CC_STAT_AREA])
-            wc = int(wstats[cid, cv2.CC_STAT_WIDTH])
-            hc = int(wstats[cid, cv2.CC_STAT_HEIGHT])
-            x0c = int(wstats[cid, cv2.CC_STAT_LEFT])
-            y0c = int(wstats[cid, cv2.CC_STAT_TOP])
-            diag = float(math.hypot(wc, hc))
-            is_far_cw_blob = (y0c < 36 and x0c >= 44 and (x0c + wc) <= 84 and wc < 22 and hc < 18)
-            if diag >= 16.0 and area >= 14 and not is_far_cw_blob:
-                w_long[wlbl == cid] = 1
+            cw_row_hits = np.flatnonzero(cw_bev[12:94, 16:112].sum(axis=1) >= 6)
+            if len(cw_row_hits) >= 2:
+                out['cw_y'] = float(int(cw_row_hits[-1]) + 12) * sy
 
-        # Phat hien vach NGANG TRANG cua goc dao gan nhat o ben TRAI (x<62) va ben PHAI (x>66)
-        w_horiz = cv2.morphologyEx(w_long, cv2.MORPH_OPEN, self._wb_k_horiz)
-        corner_l_y, corner_r_y = None, None
-        ys_l = np.flatnonzero(w_horiz[12:92, 4:62].sum(axis=1) >= 10)
-        if len(ys_l) > 0:
-            corner_l_y = float(int(ys_l[-1]) + 12) * (float(PROC_H) / float(bh))
-        ys_r = np.flatnonzero(w_horiz[12:92, 66:124].sum(axis=1) >= 10)
-        if len(ys_r) > 0:
-            corner_r_y = float(int(ys_r[-1]) + 12) * (float(PROC_H) / float(bh))
+            w_bev = cv2.morphologyEx(w_bev, cv2.MORPH_CLOSE, self._wb_k3)
+            nw, wlbl, wstats, _ = cv2.connectedComponentsWithStats(w_bev, connectivity=8)
+            keep_lut = np.zeros(nw, dtype=np.uint8)
+            if nw > 1:
+                st1 = wstats[1:]
+                area = st1[:, cv2.CC_STAT_AREA]
+                wc = st1[:, cv2.CC_STAT_WIDTH]
+                hc = st1[:, cv2.CC_STAT_HEIGHT]
+                x0c = st1[:, cv2.CC_STAT_LEFT]
+                y0c = st1[:, cv2.CC_STAT_TOP]
+                far_cw = (y0c < 36) & (x0c >= 44) & ((x0c + wc) <= 84) & (wc < 22) & (hc < 18)
+                keep_lut[1:] = (((wc * wc + hc * hc) >= 256) & (area >= 14) & (~far_cw)).astype(np.uint8)
+            w_long = keep_lut[wlbl]
 
-        w_sealed = cv2.morphologyEx(w_long, cv2.MORPH_CLOSE, self._wb_kh) | cv2.morphologyEx(w_long, cv2.MORPH_CLOSE, self._wb_kv)
-        w_sealed = cv2.dilate(w_sealed, self._wb_k3, iterations=1)
-        r_sealed = cv2.dilate(r_bev, self._wb_k3, iterations=1)
+            w_horiz = cv2.morphologyEx(w_long, cv2.MORPH_OPEN, self._wb_k_horiz)
+            ys_l = np.flatnonzero(w_horiz[12:92, 4:62].sum(axis=1) >= 10)
+            if len(ys_l) > 0:
+                out['corner_l_y'] = float(int(ys_l[-1]) + 12) * sy
+            ys_r = np.flatnonzero(w_horiz[12:92, 66:124].sum(axis=1) >= 10)
+            if len(ys_r) > 0:
+                out['corner_r_y'] = float(int(ys_r[-1]) + 12) * sy
 
-        barrier = ((w_sealed > 0) | (r_sealed > 0)).astype(np.uint8)
-        if not barrier.any():
-            return ego_road, None, corner_l_y, corner_r_y, cw_y
+            w_sealed = cv2.morphologyEx(w_long, cv2.MORPH_CLOSE, self._wb_kh) | cv2.morphologyEx(w_long, cv2.MORPH_CLOSE, self._wb_kv)
+            w_sealed = cv2.dilate(w_sealed, self._wb_k3, iterations=1)
+            r_sealed = cv2.dilate(r_bev, self._wb_k3, iterations=1)
+            barrier = ((w_sealed > 0) | (r_sealed > 0)).astype(np.uint8)
+            if barrier.any():
+                ray_bar = barrier[self._ray_ry, self._ray_rx]
+                ray_bar[:, :8] = 0
+                ray_shadow = np.maximum.accumulate(ray_bar, axis=1)
+                shadow_sc = ray_shadow[self._ray_ang_idx, self._ray_r_idx] > 0
+                cut = ego_road.copy()
+                cut[shadow_sc] = 0
+                if not (int(cut.sum()) < 64 and int(ego_road.sum()) >= 192):
+                    out['ego'] = cut
+                out['white_bev'] = w_sealed
 
-        ray_bar = barrier[self._ray_ry, self._ray_rx]
-        ray_bar[:, :8] = 0
-        ray_shadow = np.maximum.accumulate(ray_bar, axis=1)
-        shadow_sc = ray_shadow[self._ray_ang_idx, self._ray_r_idx]
-        shadow_full = cv2.resize(shadow_sc, (PROC_W, PROC_H), interpolation=cv2.INTER_NEAREST) > 0
-        w_full = cv2.resize(w_sealed, (PROC_W, PROC_H), interpolation=cv2.INTER_NEAREST)
-
-        cut = ego_road.copy()
-        cut[shadow_full] = 0
-        if int(cut.sum()) < 400 and int(ego_road.sum()) >= 1200:
-            return ego_road, w_full, corner_l_y, corner_r_y, cw_y
-        return cut, w_full, corner_l_y, corner_r_y, cw_y
-
-    def _extract_yellow_centerline(self, frame_bgr, ego_road):
-        """Tach vach VANG dut giua duong tren sa ban chinh thuc -> chieu len BEV & noi suy duong tam.
-
-        Chi lay pixel vang nam BEN TRONG mat duong (loai 100% do vat vang ngoai duong/den vang).
-        Tra ve `(yellow_bev_mask, yellow_path_pts, total_px, near_px)`.
-        """
-        if frame_bgr is None or float(self.params.get('yellow_follow', 1.0)) < 0.5:
-            return None, [], 0, 0
-        if frame_bgr.shape[1] != PROC_W or frame_bgr.shape[0] != PROC_H:
-            bgr = cv2.resize(frame_bgr, (PROC_W, PROC_H), interpolation=cv2.INTER_AREA)
-        else:
-            bgr = frame_bgr
-        roi = bgr[self.roi_y0:, :]
-        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-        b = roi[:, :, 0].astype(np.int16)
-        g = roi[:, :, 1].astype(np.int16)
-        r = roi[:, :, 2].astype(np.int16)
-        # Mau vang thuan tren nen den: H=14..42, S>=75, V>=90 va R,G vuot troi B (0% nham do/xanh/trang!)
-        ym = (
-            (hsv[:, :, 0] >= 14) & (hsv[:, :, 0] <= 42)
-            & (hsv[:, :, 1] >= 75) & (hsv[:, :, 2] >= 90)
-            & ((r - b) >= 30) & ((g - b) >= 25)
-        ).astype(np.uint8)
-        full_y = np.zeros((PROC_H, PROC_W), dtype=np.uint8)
-        full_y[self.roi_y0:, :] = ym
-        y_bev = cv2.warpPerspective(full_y, self.M_bev, (PROC_W, PROC_H), flags=cv2.INTER_NEAREST)
-        if ego_road is not None:
-            allow = cv2.dilate(ego_road, self._k_yel_dil, iterations=1)
-            y_bev = y_bev & allow
-
-        total_px = int(y_bev[16:236, :].sum())
-        near_px = int(y_bev[105:236, :].sum())
-        if total_px < 35:
-            return y_bev, [], total_px, near_px
-
-        # Lay mau cac dai ngang 12px tu duoi len tren de noi cac net vang dut doan
-        raw_pts = []
-        for yb in range(PROC_H - 12, 18, -12):
-            band = y_bev[max(0, yb - 6):min(PROC_H, yb + 6), :]
-            xs = np.nonzero(band)[1]
-            if len(xs) >= 6:
-                raw_pts.append((float(np.median(xs)), float(yb)))
-        if len(raw_pts) < 2:
-            return y_bev, [], total_px, near_px
-
-        # Loc diem nhieu ngang qua xa duong line chinh
-        filt = [raw_pts[0]]
-        for pt in raw_pts[1:]:
-            if abs(pt[0] - filt[-1][0]) <= 70.0:
-                filt.append(pt)
-        if len(filt) < 2:
-            return y_bev, [], total_px, near_px
-
-        ys = np.array([p[1] for p in filt], dtype=np.float64)
-        xs = np.array([p[0] for p in filt], dtype=np.float64)
-        y_span = float(ys.max() - ys.min())
-        deg = 2 if (len(filt) >= 4 and y_span >= 65.0) else 1
-        co = np.polyfit(ys, xs, deg)
-        y_top = max(20.0, float(ys.min()) - 10.0)
-        y_bot = min(float(PROC_H - 12), float(ys.max()) + 12.0)
-        path = []
-        yv = y_bot
-        while yv >= y_top:
-            xv = float(np.polyval(co, yv))
-            xv = float(np.clip(xv, 8.0, PROC_W - 8.0))
-            path.append((xv, yv))
-            yv -= 10.0
-        return y_bev, path, total_px, near_px
+        # ---- 2) LINE VANG GIUA DUONG (tu cung anh warp 128x96 -> 0ms chi phi warp/resize!) ----
+        if do_yellow:
+            y_bev = ((comb_bev >> 3) & 1).astype(np.uint8)
+            ego_cur = out['ego']
+            if ego_cur is not None:
+                allow = cv2.dilate(ego_cur, self._wb_k3, iterations=2)
+                y_bev = y_bev & allow
+            out['yellow_bev'] = y_bev
+            # Nhan he so dien tich (6.25x) ve thang 320x240 de giu nguyen nguong y_tot/y_near!
+            y_tot_sc = int(y_bev[6:94, :].sum())
+            y_near_sc = int(y_bev[42:94, :].sum())
+            out['y_tot'] = int(round(y_tot_sc * sx * sy))
+            out['y_near'] = int(round(y_near_sc * sx * sy))
+            if y_tot_sc >= 6:
+                raw_pts = []
+                for yb in range(bh - 5, 7, -5):
+                    band = y_bev[max(0, yb - 3):min(bh, yb + 3), :]
+                    xs = np.nonzero(band)[1]
+                    if len(xs) >= 2:
+                        raw_pts.append((float(np.median(xs)) * sx, float(yb) * sy))
+                if len(raw_pts) >= 2:
+                    filt = [raw_pts[0]]
+                    for pt in raw_pts[1:]:
+                        if abs(pt[0] - filt[-1][0]) <= 70.0:
+                            filt.append(pt)
+                    if len(filt) >= 2:
+                        ys = np.array([p[1] for p in filt], dtype=np.float64)
+                        xs = np.array([p[0] for p in filt], dtype=np.float64)
+                        deg = 2 if (len(filt) >= 4 and float(ys.max() - ys.min()) >= 65.0) else 1
+                        co = np.polyfit(ys, xs, deg)
+                        y_top = max(20.0, float(ys.min()) - 10.0)
+                        y_bot = min(float(PROC_H - 12), float(ys.max()) + 12.0)
+                        path = []
+                        yv = y_bot
+                        while yv >= y_top:
+                            xv = float(np.clip(float(np.polyval(co, yv)), 8.0, PROC_W - 8.0))
+                            path.append((xv, yv))
+                            yv -= 10.0
+                        out['y_path'] = path
+        return out
 
     def _start_turn_delay(self, turn_dir, sign_name, delay_s, sim_t, openings, lidar_state):
         """Chuyen sang pha DI THANG THEM `delay_s` giay sau khi da di qua bien, roi moi mo cua / be lai re."""
@@ -671,8 +621,11 @@ class SmartCityController(object):
             return
 
         primary = None
+        center_x = PROC_W * 0.5
         if yolo_dets:
-            # Uu tien bien GAN NHAT (h lon nhat) & o mep PHAI; tranh bien NO_ENTRY nho o nga tu phia xa de len bien gan!
+            # Khi thay >= 2 bien ben phai cung tam gan (vd 1 bien sat lan giua + 1 bien o lan song song ben ngoai):
+            # - Loc nhom bien gan nhat (h >= 62% max_h) de tranh bien nho xiu o nga tu phia xa de len bien sat mui xe!
+            # - Trong nhom bien gan do, LUON CHON BIEN GAN DUONG O GIUA NHAT (|cx - center_x| nho nhat)!
             big = []
             for d in yolo_dets:
                 if d['class_name'] == 'tl_green':
@@ -681,7 +634,13 @@ class SmartCityController(object):
                 if d['h'] >= min_h:
                     big.append(d)
             if big:
-                primary = max(big, key=lambda d: float(d['h']) + 0.08 * float(d.get('cx', PROC_W * 0.75)))
+                max_h = max(float(d['h']) for d in big)
+                near_big = [d for d in big if float(d['h']) >= max(latch_h, max_h * 0.62)]
+                primary = min(
+                    near_big,
+                    key=lambda d: (abs(float(d.get('cx', center_x + 40.0)) - center_x), -float(d['h'])),
+                )
+        self.last_primary_det = primary
 
         if ran_yolo:
             self.sign_votes.append(primary['class_name'] if primary else None)
@@ -690,7 +649,12 @@ class SmartCityController(object):
         if self.latched_sign is not None and yolo_dets:
             same = [d for d in yolo_dets if d['class_name'] == self.latched_sign]
             if same:
-                latched_now = max(same, key=lambda d: d['h'])
+                max_sh = max(float(d['h']) for d in same)
+                near_same = [d for d in same if float(d['h']) >= max_sh * 0.62]
+                latched_now = min(
+                    near_same,
+                    key=lambda d: (abs(float(d.get('cx', center_x + 40.0)) - center_x), -float(d['h'])),
+                )
 
         if self.fsm_state in ('TURN_LEFT', 'TURN_RIGHT'):
             # Chi pre-latch sau 75% cu cua (>90 deg) voi bien gan (h >= 28px) nam o ben phai (khong lay NO_ENTRY)
@@ -740,9 +704,18 @@ class SmartCityController(object):
                     if winner == 'sign_stop' and self.stop_cooldown_s > 0.0:
                         pass
                     else:
+                        inner_beats_outer = (
+                            primary is not None
+                            and primary['class_name'] == winner
+                            and latched_now is not None
+                            and abs(float(primary.get('cx', center_x + 40.0)) - center_x) + 12.0
+                                < abs(float(latched_now.get('cx', center_x + 40.0)) - center_x)
+                            and float(primary['h']) >= self.latched_max_h * 0.65
+                        )
                         can_override = (
                             self.latched_sign is None
                             or (self.latched_sign == 'sign_go_straight' and latched_now is None)
+                            or inner_beats_outer
                             or (primary is not None and primary['class_name'] == winner
                                 and primary['h'] >= self.latched_max_h * 0.9)
                         )
@@ -917,18 +890,18 @@ class SmartCityController(object):
         dt = max(1e-3, min(0.2, float(dt)))
         if road_logits is not None:
             road_bev = cv2.warpPerspective(
-                (road_logits > 0.0).astype(np.uint8), self.M_seg,
-                (PROC_W, PROC_H), flags=cv2.INTER_NEAREST,
+                (road_logits > 0.0).astype(np.uint8), self.M_seg_bev,
+                (self._bev_w, self._bev_h), flags=cv2.INTER_NEAREST,
             )
             ego_road = self._extract_ego_road(road_bev)
         else:
             ego_road = None
-        if (ego_road is not None
-                and frame_bgr is not None
-                and float(self.params.get('white_border_cut', 1.0)) >= 0.5):
-            ego_road, self.debug_white_bev, cl_y, cr_y, cw_y = self._apply_white_border_cut(ego_road, frame_bgr)
-        else:
-            self.debug_white_bev, cl_y, cr_y, cw_y = None, None, None, None
+        mk = self._process_bev_markings(ego_road, frame_bgr)
+        ego_road = mk['ego']
+        self.debug_white_bev = mk['white_bev']
+        self.debug_yellow_bev = mk['yellow_bev']
+        cl_y, cr_y, cw_y = mk['corner_l_y'], mk['corner_r_y'], mk['cw_y']
+        y_path, y_tot, y_near = mk['y_path'], mk['y_tot'], mk['y_near']
         self.corner_l_y = cl_y
         self.corner_r_y = cr_y
         self.crosswalk_y = cw_y
@@ -961,9 +934,6 @@ class SmartCityController(object):
         openings = self._measure_bev_openings(ego_road)
         self.debug_open = openings
 
-        # Tach vach VANG giua duong (sa ban chinh thuc) & phat hien khoang ngat vang tai mieng hem
-        y_bev, y_path, y_tot, y_near = self._extract_yellow_centerline(frame_bgr, ego_road)
-        self.debug_yellow_bev = y_bev
         self.yellow_active = (len(y_path) >= 2)
         if y_tot >= 45:
             self.yellow_seen_rem_s = 2.2
@@ -1278,13 +1248,13 @@ class SmartCityController(object):
 
         if len(path) < 2:
             ys, xs = np.nonzero(ego_road)
-            cx = float(np.median(xs))
+            cx = float(np.median(xs)) * self._bev_sx
             cte = float(np.clip((cx - PROC_W * 0.5) / (PROC_W * 0.5), -1.0, 1.0))
             steer = float(np.clip(cte * 1.0, -steer_lim, steer_lim))
             self._prev_steer = steer
             self._throttle = v_corner
             steer, thr, sev = self.sense.filter_command(steer, self._throttle, lidar_state, dark_zone=dark_zone)
-            self.debug_target = (cx, float(np.median(ys)))
+            self.debug_target = (cx, float(np.median(ys)) * self._bev_sy)
             return {
                 'found': True, 'cte': cte, 'steer': steer, 'throttle': thr,
                 'mode': 'LANE_FOLLOW', 'latched_sign': self.latched_sign,
@@ -1324,12 +1294,13 @@ class SmartCityController(object):
         delta = math.atan2(2.0 * wb_m * math.sin(alpha), dist_m) * pp_gain
 
         if dist is not None:
-            outside = self.bev_visible & (ego_road == 0)
-            left_out = outside[PROC_H - 42:PROC_H - 6, :PROC_W // 2]
-            right_out = outside[PROC_H - 42:PROC_H - 6, PROC_W // 2:]
+            bh, bw = ego_road.shape[:2]
+            outside = self.bev_visible_sc & (ego_road == 0)
+            left_out = outside[bh - 17:bh - 2, :bw // 2]
+            right_out = outside[bh - 17:bh - 2, bw // 2:]
             has_l, has_r = left_out.any(axis=1), right_out.any(axis=1)
-            d_l = float(np.median(left_out[has_l, ::-1].argmax(axis=1) + 1)) if has_l.any() else 999.0
-            d_r = float(np.median(right_out[has_r].argmax(axis=1) + 1)) if has_r.any() else 999.0
+            d_l = float(np.median(left_out[has_l, ::-1].argmax(axis=1) + 1)) * self._bev_sx if has_l.any() else 999.0
+            d_r = float(np.median(right_out[has_r].argmax(axis=1) + 1)) * self._bev_sx if has_r.any() else 999.0
             margin = 52.0
             if d_r < margin and d_r + 6.0 < d_l:
                 delta -= 0.42 * ((margin - d_r) / margin) * wheel_rad

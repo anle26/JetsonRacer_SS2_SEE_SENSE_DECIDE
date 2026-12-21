@@ -37,10 +37,10 @@ class SenseObstacleFilter(object):
         self.dark_max_throttle = float(dark_max_throttle)
 
     def is_dark_zone(self, bgr):
-        """Phat hien khu vuc thieu sang (camera suy giam -> uu tien LiDAR)."""
+        """Phat hien khu vuc thieu sang (lay mau buoc nhay 8px -> nhanh hon 64x!)."""
         if bgr is None:
             return False
-        mean_luma = float(np.mean(bgr))
+        mean_luma = float(np.mean(bgr[::8, ::8]))
         return mean_luma < self.dark_luma_thresh
 
     def filter_command(self, steer, throttle, lidar_state, dark_zone=False):

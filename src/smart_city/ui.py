@@ -36,7 +36,7 @@ class SmartCityUI(object):
 
     def __init__(self, driver_kind='nvidia', source_kind='csi', video_path=None,
                  overrides=('configs/smart_city_see.yaml',), record=False,
-                 preview_hz=4.0, run_preview_hz=1.5):
+                 preview_hz=2.5, run_preview_hz=1.0):
         import ipywidgets as widgets
         from IPython.display import display
 
@@ -59,7 +59,7 @@ class SmartCityUI(object):
         w = self._widgets
         self.img_widget = w.Image(format='jpeg', width=640, height=280)
         self.status_html = w.HTML(
-            value='<b>SmartCity UI v2.14 (Fast 128x96 White-Corner + Crosswalk Turn Lock)</b> | Chua mo camera | Driver: <code>%s</code> | Lane: <code>%s</code> | SEE: <code>%s</code>'
+            value='<b>SmartCity UI v2.15 (Turbo FPS + Inner-Sign Priority + Crosswalk/Corner)</b> | Chua mo camera | Driver: <code>%s</code> | Lane: <code>%s</code> | SEE: <code>%s</code>'
             % (self.engine.driver_kind, self.engine.lane_model.backend, self.engine.see_model.backend)
         )
         self.log_box = w.HTML(value='<pre style="font-size:11px;max-height:110px;overflow:auto;">San sang...</pre>')
@@ -179,7 +179,7 @@ class SmartCityUI(object):
                 last_ui = now
                 vis = self.engine.render_preview_bgr()
                 if vis is not None:
-                    ok, buf = cv2.imencode('.jpg', vis, [int(cv2.IMWRITE_JPEG_QUALITY), 68])
+                    ok, buf = cv2.imencode('.jpg', vis, [int(cv2.IMWRITE_JPEG_QUALITY), 58])
                     if ok:
                         self.img_widget.value = buf.tobytes()
                 if self.engine.armed:

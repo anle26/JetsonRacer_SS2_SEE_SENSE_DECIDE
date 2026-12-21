@@ -27,7 +27,7 @@ camera:
 pipeline:
   proc_width: 320
   proc_height: 240
-  control_hz: 20
+  control_hz: 30
 
 control:
   driver:

@@ -30,6 +30,7 @@ class SeeImagePreprocessor(object):
         self._cache_shape = None
         self._inv_r = None
         self._inv_b = None
+        self._gain3 = None
         self._map1 = None
         self._map2 = None
 
@@ -67,9 +68,13 @@ class SeeImagePreprocessor(object):
             )
             self._inv_r = (1.0 / poly_r).astype(np.float32)
             self._inv_b = (1.0 / poly_b).astype(np.float32)
+            self._gain3 = np.ascontiguousarray(
+                np.dstack([self._inv_b, np.ones((h, w), dtype=np.float32), self._inv_r])
+            )
         else:
             self._inv_r = None
             self._inv_b = None
+            self._gain3 = None
 
         if self.undistort_enabled:
             un = self.cfg.get('undistort', {})
@@ -103,11 +108,10 @@ class SeeImagePreprocessor(object):
         if self._cache_shape != (h, w):
             self._build_maps(h, w)
         out = bgr
-        if self._inv_r is not None and self._inv_b is not None:
-            f = out.astype(np.float32)
-            f[:, :, 2] *= self._inv_r
-            f[:, :, 0] *= self._inv_b
-            out = np.clip(f, 0.0, 255.0).astype(np.uint8)
+        if self._gain3 is not None:
+            f = np.multiply(out, self._gain3, dtype=np.float32)
+            np.clip(f, 0.0, 255.0, out=f)
+            out = f.astype(np.uint8)
         if self._map1 is not None:
             out = cv2.remap(out, self._map1, self._map2, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
         return out

@@ -501,23 +501,45 @@ class SmartCityEngine(object):
         cv2.putText(panel1, 'BIEN PHAI ->', (min(pw - 76, min_x_px + 3), 13),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.34, (255, 220, 0), 1, cv2.LINE_AA)
 
+        prim = self.ctrl.last_primary_det
+        prim_bb = prim.get('bbox') if isinstance(prim, dict) else None
+        right_cnt = sum(
+            1 for d in self._last_see_dets
+            if (float(d.get('cx', 0.0)) >= min_x_px) or (d['class_name'] in ('tl_red', 'tl_yellow', 'tl_green', 'sign_stop'))
+        )
         for d in self._last_see_dets:
             x1, y1, x2, y2 = [int(round(v)) for v in d['bbox']]
             in_right = (float(d.get('cx', 0.0)) >= min_x_px) or (d['class_name'] in ('tl_red', 'tl_yellow', 'tl_green', 'sign_stop'))
-            col = SEE_COLORS_BGR.get(d['class_id'], (0, 255, 255)) if in_right else (130, 130, 130)
-            cv2.rectangle(panel1, (x1, y1), (x2, y2), col, 2 if in_right else 1)
-            tag = '' if in_right else '[BO] '
+            is_prim = (prim_bb is not None and d.get('bbox') == prim_bb)
+            if not in_right:
+                col, thick, tag = (130, 130, 130), 1, '[BO] '
+            elif right_cnt >= 2 and prim_bb is not None and not is_prim and d['class_name'] != 'tl_green':
+                col, thick, tag = (160, 160, 160), 1, '[NGOAI] '
+            else:
+                col = SEE_COLORS_BGR.get(d['class_id'], (0, 255, 255))
+                thick = 3 if (right_cnt >= 2 and is_prim) else 2
+                tag = '[*] ' if (right_cnt >= 2 and is_prim) else ''
+            cv2.rectangle(panel1, (x1, y1), (x2, y2), col, thick)
             lbl = '%s%s %.2f (%dpx)' % (tag, SEE_SHORT.get(d['class_id'], d['class_name']), d['conf'], int(round(d['h'])))
             cv2.putText(panel1, lbl, (max(2, x1), max(14, y1 - 3)),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.36, col, 1, cv2.LINE_AA)
 
         panel2 = np.zeros((ph, pw, 3), dtype=np.uint8)
         if self.ctrl.debug_road_bev is not None:
-            panel2[self.ctrl.debug_road_bev > 0] = (28, 125, 32)
+            rb_vis = self.ctrl.debug_road_bev
+            if rb_vis.shape[0] != ph or rb_vis.shape[1] != pw:
+                rb_vis = cv2.resize(rb_vis, (pw, ph), interpolation=cv2.INTER_NEAREST)
+            panel2[rb_vis > 0] = (28, 125, 32)
         if self.ctrl.debug_white_bev is not None:
-            panel2[self.ctrl.debug_white_bev > 0] = (235, 235, 235)
+            wb_vis = self.ctrl.debug_white_bev
+            if wb_vis.shape[0] != ph or wb_vis.shape[1] != pw:
+                wb_vis = cv2.resize(wb_vis, (pw, ph), interpolation=cv2.INTER_NEAREST)
+            panel2[wb_vis > 0] = (235, 235, 235)
         if self.ctrl.debug_yellow_bev is not None:
-            panel2[self.ctrl.debug_yellow_bev > 0] = (0, 235, 255)
+            yb_vis = self.ctrl.debug_yellow_bev
+            if yb_vis.shape[0] != ph or yb_vis.shape[1] != pw:
+                yb_vis = cv2.resize(yb_vis, (pw, ph), interpolation=cv2.INTER_NEAREST)
+            panel2[yb_vis > 0] = (0, 235, 255)
         # Ve vach CAM danh dau goc ngang trang (GOC_L / GOC_R) & vach TIM danh dau CROSSWALK!
         if self.ctrl.corner_l_y is not None:
             yl = int(round(self.ctrl.corner_l_y))
