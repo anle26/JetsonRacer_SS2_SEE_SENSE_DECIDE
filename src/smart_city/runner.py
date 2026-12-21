@@ -181,7 +181,7 @@ class SmartCityEngine(object):
             roi_top=roi_top,
             backend=self.cfg.get('lane.backend', 'auto'),
             gpu_lock=SHARED_TRT_GPU_LOCK,
-            road_guard=bool(self.cfg.get('lane.road_guard', True)),
+            road_guard=bool(self.cfg.get('lane.road_guard', False)),
         )
 
         self.see_model = SeeYoloModel(

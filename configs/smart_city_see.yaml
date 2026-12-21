@@ -7,8 +7,8 @@ lane:
   engine: models/lane_road_only_fast.engine
   onnx: models/lane_road_only_fast.onnx
   roi_top: 0.34
-  # Hang rao chan vien cam/do, dao xanh & mang trang ngoai duong (khong chan vach crosswalk)
-  road_guard: true
+  # Tat bo loc road_guard de dung thang output goc cua model `lane_road_only_fast` (khop sa ban chinh thuc nen den - vien trang - ngoai do!)
+  road_guard: false
   warp_src: [[0.00, 0.92], [1.00, 0.92], [0.66, 0.42], [0.33, 0.42]]
   warp_dst_margin: 0.32
 

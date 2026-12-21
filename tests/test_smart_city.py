@@ -58,6 +58,7 @@ def test_real_models():
         onnx_path=os.path.join(ROOT, 'models', 'lane_road_only_fast.onnx'),
     )
     try:
+        assert not lm.road_guard.enabled, 'road_guard must be OFF by default for official black-road mat'
         logits = lm.infer(dummy)
         assert logits.shape == (64, 128)
         print('[OK] Model 1 Lane (%s | %.1fms)' % (lm.backend, lm.last_infer_ms))

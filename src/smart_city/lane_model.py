@@ -142,7 +142,7 @@ class LaneRoadModel(object):
 
     def __init__(self, engine_path='models/lane_road_only_fast.engine',
                  onnx_path=None, roi_top=0.34, backend='auto', gpu_lock=None,
-                 road_guard=True):
+                 road_guard=False):
         self.engine_path = engine_path
         self.onnx_path = onnx_path or (os.path.splitext(engine_path)[0] + '.onnx')
         self.roi_top = float(roi_top)
