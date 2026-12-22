@@ -32,6 +32,7 @@ from .lidar_io import (
     save_sense_config,
 )
 from .sense import LidarGapNavigator
+from .sense_web_drive import KeyboardRampController, SenseKeyboardWebServer
 
 
 def _repo_root():
@@ -150,7 +151,7 @@ class SenseLidarUI(object):
         self._bag_proc = None
         self._bag_file = ''
 
-        # Trang thai van hanh: 'IDLE' | 'AUTO' (chay thi tu hanh) | 'MANUAL' (lai tay cam thu data)
+        # Trang thai van hanh: 'IDLE' | 'AUTO' (tu hanh) | 'MANUAL' (gamepad) | 'KEYBOARD' (ban phim WASD)
         self.control_state = 'IDLE'
         self.recording = False
         self.current_event = 'clean'
@@ -160,12 +161,22 @@ class SenseLidarUI(object):
         self._start_t = time.monotonic()
         self._last_seq = None
         self._last_scan_t = None
+        self._last_ctrl_t = time.monotonic()
         self._scan_dts = []
         self._last_steer_raw = 0.0
         self._last_thr_raw = 0.0
         self._last_steer_cmd = 0.0
         self._last_thr_cmd = 0.0
+        self._last_stats = {'min_front_m': 4.0, 'min_left_m': 4.0, 'min_right_m': 4.0, 'min_back_m': 4.0}
+        self._last_pts = 0
+        self._latest_radar_jpg = b''
         self._log_lines = []
+        self.kb = KeyboardRampController(
+            v_fwd=float(self.ccfg.get('throttle_max', 0.24)),
+            v_rev=0.22,
+            steer_max=float(self.ccfg.get('steering_max', 0.88)),
+        )
+        self._kb_server = None
 
         self._build_widgets()
 
@@ -279,6 +290,10 @@ class SenseLidarUI(object):
             value=float(self.ccfg.get('steering_max', 0.85)), min=0.40, max=1.00, step=0.05,
             description='Lai tay cam:', layout=w.Layout(width='320px'),
         )
+        self.btn_kb_web = w.Button(description='MO BAN PHIM WASD (8770)', button_style='info')
+        self.kb_link_html = w.HTML(value='<span style="font-size:11px;color:#475569;">Bam nut ben canh de mo trang lai ban phim W/A/S/D tren trinh duyet!</span>')
+        self.btn_kb_web.on_click(self._on_open_kb_web)
+
         self.btn_manual = w.Button(description='BAT LAI TAY CAM', button_style='warning', disabled=True)
         self.btn_rec = w.Button(description='BAT DAU GHI', button_style='success', disabled=True)
         self.btn_stop_rec = w.Button(description='DUNG GHI', button_style='', disabled=True)
@@ -292,6 +307,9 @@ class SenseLidarUI(object):
         self.btn_map.on_click(self._on_save_map)
 
         panel_collect = w.VBox([
+            w.HBox([self.btn_kb_web]),
+            self.kb_link_html,
+            w.HTML('<hr>'),
             self.txt_vehicle,
             self.dd_scenario,
             self.dd_tag,
@@ -317,7 +335,103 @@ class SenseLidarUI(object):
 
     @property
     def is_armed(self):
-        return self.control_state in ('AUTO', 'MANUAL')
+        return self.control_state in ('AUTO', 'MANUAL', 'KEYBOARD')
+
+    def _on_open_kb_web(self, _btn=None, port=8770):
+        if self._kb_server is None:
+            try:
+                self._kb_server = SenseKeyboardWebServer(self, host='0.0.0.0', port=int(port)).start()
+                url = self._kb_server.url
+                self.kb_link_html.value = (
+                    '<div style="padding:5px 8px;border-radius:6px;background:#dbeafe;color:#1e3a8a;font-size:12px;">'
+                    '<b>DA MO WEB WASD:</b> <a href="%s" target="_blank" style="font-weight:700;">%s</a> '
+                    '(mo tab moi -> bam [1. BAT LAI BAN PHIM] -> lai W/A/S/D!)'
+                    '</div>' % (url, url)
+                )
+                self._log('Da mo Web ban phim WASD tai %s' % url)
+            except Exception as exc:
+                self._log('LOI mo Web WASD: %s' % exc)
+        return self._kb_server
+
+    # ---- Adapter cho SenseKeyboardWebServer (chia se chung LiDAR & driver voi Tab 2!) ----
+    def handle_keys(self, payload):
+        self.kb.update_keys(payload)
+
+    def handle_action(self, body):
+        act = str(body.get('action', ''))
+        if act == 'arm':
+            if not self._running:
+                self._on_open_lidar()
+            if self._running:
+                self.disarm_safe()
+                self.kb.reset()
+                self.control_state = 'KEYBOARD'
+                self._log('BAT LAI BAN PHIM WASD (%s)!' % self.dd_drive.value)
+        elif act == 'disarm':
+            self.disarm_safe()
+            self._log('Tat lai ban phim WASD (ga=0).')
+        elif act == 'estop':
+            self._on_estop()
+        elif act == 'start_rec':
+            if not self._running:
+                self._on_open_lidar()
+            self._on_start_rec()
+        elif act == 'stop_rec':
+            self._on_stop_rec()
+        elif act == 'set_params':
+            if 'vehicle_id' in body:
+                self.txt_vehicle.value = str(body['vehicle_id'] or 'jetracer_01')
+            if 'scenario' in body:
+                val = str(body['scenario'] or 'clean')
+                if val in ('clean', 'recovery', 'obstacles_c1', 'obstacles_c2', 'obstacles_c3', 'dead_end', 'val_test', 'calib'):
+                    self.dd_scenario.value = val
+            if 'event_tag' in body:
+                tval = str(body['event_tag'] or 'clean')
+                if tval in ('clean', 'recovery', 'obstacle', 'dead_end', 'corner_90'):
+                    self.dd_tag.value = tval
+            if 'v_fwd' in body:
+                self.kb.v_fwd = float(body['v_fwd'])
+            if 'v_rev' in body:
+                self.kb.v_rev = float(body['v_rev'])
+            if 'steer_max' in body:
+                self.kb.steer_max = float(body['steer_max'])
+            if 'steer_ramp_s' in body:
+                self.kb.steer_ramp_s = max(0.04, float(body['steer_ramp_s']))
+            if 'angle_offset_deg' in body:
+                self.lcfg['angle_offset_deg'] = float(body['angle_offset_deg'])
+                if 'angle_offset_deg' in self.sliders:
+                    self.sliders['angle_offset_deg'].value = float(body['angle_offset_deg'])
+        elif act == 'save_config':
+            self._on_save_config()
+
+    def get_state(self):
+        hz = (len(self._scan_dts) / sum(self._scan_dts)) if self._scan_dts and sum(self._scan_dts) > 0 else 0.0
+        rec_n = self.writer.n_written if (self.recording and self.writer is not None) else 0
+        return {
+            'armed': self.control_state == 'KEYBOARD',
+            'recording': bool(self.recording),
+            'n_written': int(rec_n),
+            'hz': round(hz, 1),
+            'pts': int(self._last_pts),
+            'min_front_m': round(float(self._last_stats['min_front_m']), 3),
+            'min_left_m': round(float(self._last_stats['min_left_m']), 3),
+            'min_right_m': round(float(self._last_stats['min_right_m']), 3),
+            'min_back_m': round(float(self._last_stats['min_back_m']), 3),
+            'steer': round(float(self._last_steer_cmd), 3),
+            'throttle': round(float(self._last_thr_cmd), 3),
+            'vehicle_id': str(self.txt_vehicle.value or 'jetracer_01'),
+            'scenario': str(self.dd_scenario.value or 'clean'),
+            'event_tag': str(self.current_event or 'clean'),
+            'v_fwd': round(float(self.kb.v_fwd), 2),
+            'v_rev': round(float(self.kb.v_rev), 2),
+            'steer_max': round(float(self.kb.steer_max), 2),
+            'steer_ramp_s': round(float(self.kb.steer_ramp_s), 2),
+            'angle_offset_deg': round(float(self.lcfg.get('angle_offset_deg', 0.0)), 1),
+            'logs': list(reversed(self._log_lines)),
+        }
+
+    def get_radar_jpg(self):
+        return self._latest_radar_jpg
 
     def _log(self, msg):
         self._log_lines.append('[%s] %s' % (time.strftime('%H:%M:%S'), msg))
@@ -508,6 +622,7 @@ class SenseLidarUI(object):
         """Cat ga ngay lap tuc (duoc goi khi bam DUNG, E-STOP hoac CHUYEN TAB!)."""
         with self._lock:
             self.control_state = 'IDLE'
+            self.kb.reset()
             rl = self._run_logger
             self._run_logger = None
             bp = self._bag_proc if not self.recording else None
@@ -594,12 +709,21 @@ class SenseLidarUI(object):
 
     def _loop(self):
         last_vis = 0.0
+        self._last_ctrl_t = time.monotonic()
         while self._running:
-            fr, seq = self.source.read(wait_s=0.06, last_seq=self._last_seq)
+            now_c = time.monotonic()
+            dt_c = now_c - self._last_ctrl_t
+            self._last_ctrl_t = now_c
+            if self.control_state == 'KEYBOARD':
+                s_k, t_k, _stale = self.kb.step(dt_c, now_mono=now_c)
+                self._last_steer_raw, self._last_thr_raw = s_k, t_k
+                self._send_drive(s_k, t_k)
+            elif self.control_state == 'MANUAL':
+                s_m, t_m, _ok = self._read_gamepad()
+                self._send_drive(s_m, t_m)
+
+            fr, seq = self.source.read(wait_s=0.025, last_seq=self._last_seq)
             if fr is None or seq == self._last_seq:
-                if self.control_state == 'MANUAL':
-                    s_m, t_m, _ok = self._read_gamepad()
-                    self._send_drive(s_m, t_m)
                 continue
             self._last_seq = seq
             now = time.monotonic()
@@ -623,6 +747,8 @@ class SenseLidarUI(object):
             nav_mode = 'IDLE'
             travel_m = self.nav.travel_dist_m
             st = compute_sector_stats(r180, v180, max_range_m=rmax)
+            self._last_stats = st
+            self._last_pts = int((v360 > 0).sum())
 
             if self.control_state == 'AUTO':
                 out = self.nav.step(r180, v180, dt, sim_t, odom=fr.odom, odom_valid=fr.odom_valid)
@@ -630,6 +756,7 @@ class SenseLidarUI(object):
                 target_deg = out['target_deg']
                 travel_m = out['travel_dist_m']
                 st = out['stats']
+                self._last_stats = st
                 use_s, use_t = float(out['steer']), float(out['throttle'])
                 self._send_drive(use_s, use_t)
                 with self._lock:
@@ -644,10 +771,12 @@ class SenseLidarUI(object):
                             1 if fr.odom_valid else 0, round(float(od[0]), 3), round(float(od[1]), 3),
                             round(float(od[2]), 3), round(use_s, 3), round(use_t, 3),
                         ])
+            elif self.control_state == 'KEYBOARD':
+                use_s, use_t = self._last_steer_cmd, self._last_thr_cmd
+                nav_mode = 'WASD_KEY'
             elif self.control_state == 'MANUAL':
-                use_s, use_t, _pad_ok = self._read_gamepad()
+                use_s, use_t = self._last_steer_cmd, self._last_thr_cmd
                 nav_mode = 'MANUAL_PAD'
-                self._send_drive(use_s, use_t)
             else:
                 max_lin = max(0.05, float(self.ccfg.get('max_linear_vel_mps', 0.45)))
                 max_ang = max(0.20, float(self.ccfg.get('max_angular_vel_radps', 2.2)))
@@ -665,7 +794,7 @@ class SenseLidarUI(object):
                         event_tag=EVENT_TAG_BY_NAME.get(self.current_event, 0),
                     )
 
-            if now - last_vis >= 0.18:
+            if now - last_vis >= 0.14:
                 last_vis = now
                 hz = (len(self._scan_dts) / sum(self._scan_dts)) if self._scan_dts and sum(self._scan_dts) > 0 else 0.0
                 rec_n = self.writer.n_written if (self.recording and self.writer is not None) else 0
@@ -679,16 +808,18 @@ class SenseLidarUI(object):
                     status_lines=[
                         'F=%.2fm L=%.2fm R=%.2fm B=%.2fm | %.1fHz (%d pts)' % (
                             st['min_front_m'], st['min_left_m'], st['min_right_m'], st['min_back_m'],
-                            hz, int((v360 > 0).sum())),
+                            hz, self._last_pts),
                         '%s | S=%.1fm | REC=%s(%d) | lai=%+.2f ga=%+.2f' % (
                             nav_mode, travel_m, 'ON' if self.recording else 'OFF', rec_n, use_s, use_t),
                     ],
                 )
                 ok_jpg, buf = cv2.imencode('.jpg', radar, [int(cv2.IMWRITE_JPEG_QUALITY), 76])
                 if ok_jpg:
-                    self.img_radar.value = buf.tobytes()
+                    jpg_bytes = buf.tobytes()
+                    self._latest_radar_jpg = jpg_bytes
+                    self.img_radar.value = jpg_bytes
 
-                bg = '#dcfce7' if self.control_state == 'AUTO' else (
+                bg = '#dcfce7' if self.control_state in ('AUTO', 'KEYBOARD') else (
                     '#dbeafe' if self.recording else ('#fef3c7' if self.control_state == 'MANUAL' else '#e2e8f0')
                 )
                 self.status_html.value = (
@@ -701,4 +832,10 @@ class SenseLidarUI(object):
                 )
 
     def close(self):
+        if self._kb_server is not None:
+            try:
+                self._kb_server.stop()
+            except Exception:
+                pass
+            self._kb_server = None
         self._on_close_lidar()

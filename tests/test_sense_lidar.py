@@ -39,6 +39,11 @@ from smart_city.lidar_io import (  # noqa: E402
     unpack_lidar_udp_packet,
 )
 from smart_city.sense import LidarGapNavigator  # noqa: E402
+from smart_city.sense_web_drive import (  # noqa: E402
+    KeyboardRampController,
+    SenseKeyboardWebServer,
+    StandaloneKeyboardSenseApp,
+)
 from smart_city.ui import SmartCityHubUI  # noqa: E402
 import check_lidar_calib  # noqa: E402
 import collect_lidar_data  # noqa: E402
@@ -334,13 +339,71 @@ def test_pure_pyserial_rplidar_parser():
     print('[OK] test_pure_pyserial_rplidar_parser (zero-install RPLIDAR + FIFO resync + cong tac ngoai)')
 
 
+def test_keyboard_wasd_ramp_and_web_server():
+    try:
+        from urllib.request import Request, urlopen
+    except ImportError:
+        from urllib2 import Request, urlopen
+
+    # 1. Kiem tra bo ramp ban phim WASD + Shift + ESC 2 nhip lui + Watchdog 0.4s
+    kb = KeyboardRampController(v_fwd=0.26, v_rev=0.22, steer_max=0.88, steer_ramp_s=0.20, watchdog_s=0.35)
+    t0 = 100.0
+    kb._last_rx = t0
+    kb.keys['w'] = True
+    kb.keys['a'] = True
+    # Sau 0.10s giu W+A -> lai tang muot nua goc (khong giat cuc) va ga tien > 0
+    s1, th1, st1 = kb.step(0.10, now_mono=t0 + 0.10)
+    assert not st1 and (-0.60 < s1 < -0.30) and th1 > 0.10, 'Ramp W+A sai: (%s, %s)' % (s1, th1)
+    # Qua watchdog (> 0.35s khong nhan tin hieu) -> TU DONG cat ga = 0!
+    s2, th2, st2 = kb.step(0.05, now_mono=t0 + 0.50)
+    assert st2 is True and th2 == 0.0, 'Watchdog khong cat ga: (%s, %s)' % (s2, th2)
+
+    # 2. Kiem tra HTTP server thuc te (GET /, POST /api/action, POST /api/keys, GET /api/state, GET /radar.jpg)
+    tmp = tempfile.mkdtemp(prefix='sc_kb_web_')
+    app = StandaloneKeyboardSenseApp(lidar_source='synthetic', driver_kind='dryrun', vehicle_id='jetracer_kb')
+    app.data_root = tmp
+    app.start()
+    srv = SenseKeyboardWebServer(app, host='127.0.0.1', port=0).start()
+    base = 'http://127.0.0.1:%d' % srv.port
+    try:
+        html = urlopen(base + '/').read().decode('utf-8')
+        assert 'WASD' in html and '/api/keys' in html
+
+        def _post(ep, obj):
+            req = Request(base + ep, data=json.dumps(obj).encode('utf-8'), headers={'Content-Type': 'application/json'})
+            return json.loads(urlopen(req).read().decode('utf-8'))
+
+        _post('/api/action', {'action': 'arm'})
+        _post('/api/action', {'action': 'start_rec'})
+        _post('/api/keys', {'w': True, 'd': True, 'a': False, 's': False, 'shift': False})
+        time.sleep(0.35)
+        st = json.loads(urlopen(base + '/api/state').read().decode('utf-8'))
+        assert st['armed'] is True and st['recording'] is True
+        assert st['steer'] > 0.2 and st['throttle'] > 0.1
+        jpg = urlopen(base + '/radar.jpg').read()
+        assert len(jpg) > 500
+
+        _post('/api/action', {'action': 'estop'})
+        _post('/api/action', {'action': 'stop_rec'})
+        st2 = json.loads(urlopen(base + '/api/state').read().decode('utf-8'))
+        assert st2['armed'] is False and st2['recording'] is False
+        sessions = inspect_lidar_dataset.find_sessions(tmp)
+        assert len(sessions) == 1
+    finally:
+        srv.stop()
+        app.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+    print('[OK] test_keyboard_wasd_ramp_and_web_server (WASD ramp + watchdog + HTTP + record)')
+
+
 def main():
     test_minpool_and_udp()
     test_pure_pyserial_rplidar_parser()
     test_lidar_gap_navigator()
     test_cli_calib_collect_inspect()
     test_unified_two_tab_ui()
-    print('\n=== TAT CA 5/5 TEST BAI 2 SENSE & GIAO DIEN 2 TAB PASS 100%! ===')
+    test_keyboard_wasd_ramp_and_web_server()
+    print('\n=== TAT CA 6/6 TEST BAI 2 SENSE & GIAO DIEN 2 TAB + WASD PASS 100%! ===')
     return 0
 
 
