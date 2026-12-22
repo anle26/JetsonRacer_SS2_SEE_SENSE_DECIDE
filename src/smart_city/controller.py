@@ -136,7 +136,10 @@ class SmartCityController(object):
             'stop_hold_s': 3.2,
             'stop_cooldown_s': 6.0,
             'speed_limit_duration_s': 8.0,
-            'red_clear_s': 1.2,
+            'red_clear_s': 4.0,          # Cho an toan qua khoang tat chuyen giao giua Do -> Xanh (thay Xanh di ngay!)
+            'red_stop_cy': 26.0,         # Tam den do (px tu mep tren 0..240) de dung dung truoc vach & van thay ro den!
+            'red_stop_cw_y': 188.0,      # Bo tro: vach crosswalk BEV (0..240) khi dang tien lai den do
+            'v_red_approach': 0.17,      # Toc do bo em tien sat vach dung den do (giam quan tinh truot qua vach)
             'lidar_stop_dist_m': 0.32,
             'lidar_avoid_dist_m': 0.72,
             'lidar_branch_blocked_m': 0.55,
@@ -199,6 +202,8 @@ class SmartCityController(object):
         self.stop_elapsed_s = 0.0
         self.stop_cooldown_s = 0.0
         self.red_missing_t = 0.0
+        self.red_approach_last_cy = 999.0
+        self.red_approach_missing_t = 0.0
         self.speed_limit_rem_s = 0.0
         self.ped_slow_rem_s = 0.0
         self.conflict_elapsed_s = 0.0
@@ -598,6 +603,19 @@ class SmartCityController(object):
 
         red_dets = [d for d in (yolo_dets or []) if d['class_name'] == 'tl_red']
         green_dets = [d for d in (yolo_dets or []) if d['class_name'] == 'tl_green']
+        stop_cy = float(self.params.get('red_stop_cy', 26.0))
+        stop_cw_y = float(self.params.get('red_stop_cw_y', 188.0))
+
+        def _is_at_red_stop_line(r_det):
+            r_cy = float(r_det.get('cy', min(20.0, stop_cy)))
+            if r_cy <= stop_cy:
+                return True, r_cy
+            near_corner = max(self.corner_l_y or 0.0, self.corner_r_y or 0.0) >= 135.0
+            if (self.crosswalk_y is not None and self.crosswalk_y >= stop_cw_y
+                    and r_cy <= stop_cy + 14.0 and near_corner):
+                return True, r_cy
+            return False, r_cy
+
         if self.fsm_state == 'WAIT_RED':
             if green_dets:
                 self.fsm_state = 'LANE_FOLLOW'
@@ -610,14 +628,54 @@ class SmartCityController(object):
                 if self.red_missing_t >= float(self.params['red_clear_s']):
                     self.fsm_state = 'LANE_FOLLOW'
                     self.red_missing_t = 0.0
-                    self._log(sim_t, 'Het den do -> tiep tuc chay')
+                    self._log(sim_t, 'Het den do (timeout %.1fs) -> tiep tuc chay' % float(self.params['red_clear_s']))
+            return
+
+        if self.fsm_state == 'APPROACH_RED':
+            if green_dets:
+                self.fsm_state = 'LANE_FOLLOW'
+                self.red_approach_last_cy = 999.0
+                self.red_approach_missing_t = 0.0
+                self._log(sim_t, 'Den chuyen XANH khi dang tien lai -> di tiep!')
+                return
+            if red_dets:
+                r_best = min(red_dets, key=lambda d: float(d.get('cy', min(20.0, stop_cy))))
+                at_line, r_cy = _is_at_red_stop_line(r_best)
+                self.red_approach_last_cy = r_cy
+                self.red_approach_missing_t = 0.0
+                if at_line:
+                    self.fsm_state = 'WAIT_RED'
+                    self.red_missing_t = 0.0
+                    self.signs_obeyed.append({'t': round(float(sim_t), 2), 'sign': 'tl_red', 'action': 'STOP_RED'})
+                    self._log(sim_t, 'Toi vach den do (y_den=%.0fpx, cw=%.0f) -> DUNG TRUOC VACH!' % (
+                        r_cy, self.crosswalk_y if self.crosswalk_y is not None else 0.0))
+            else:
+                self.red_approach_missing_t += dt
+                # Neu den do dang o rat gan vach dung ma tat (chuyen giao do->xanh hoac cham mep tren) -> DUNG NGAY!
+                if self.red_approach_last_cy <= stop_cy + 14.0:
+                    self.fsm_state = 'WAIT_RED'
+                    self.red_missing_t = 0.0
+                    self.signs_obeyed.append({'t': round(float(sim_t), 2), 'sign': 'tl_red', 'action': 'STOP_RED'})
+                    self._log(sim_t, 'Den do sat vach tat/cham mep (y=%.0fpx) -> DUNG CHO DEN XANH!' % self.red_approach_last_cy)
+                elif self.red_approach_missing_t >= 0.45:
+                    self.fsm_state = 'LANE_FOLLOW'
+                    self.red_approach_last_cy = 999.0
+                    self.red_approach_missing_t = 0.0
             return
 
         if red_dets and self.fsm_state == 'LANE_FOLLOW':
-            self.fsm_state = 'WAIT_RED'
-            self.red_missing_t = 0.0
-            self.signs_obeyed.append({'t': round(float(sim_t), 2), 'sign': 'tl_red', 'action': 'STOP_RED'})
-            self._log(sim_t, 'Phat hien DEN DO -> DUNG AN TOAN!')
+            r_best = min(red_dets, key=lambda d: float(d.get('cy', min(20.0, stop_cy))))
+            at_line, r_cy = _is_at_red_stop_line(r_best)
+            if at_line:
+                self.fsm_state = 'WAIT_RED'
+                self.red_missing_t = 0.0
+                self.signs_obeyed.append({'t': round(float(sim_t), 2), 'sign': 'tl_red', 'action': 'STOP_RED'})
+                self._log(sim_t, 'Phat hien DEN DO tai vach (y=%.0fpx) -> DUNG AN TOAN!' % r_cy)
+            else:
+                self.fsm_state = 'APPROACH_RED'
+                self.red_approach_last_cy = r_cy
+                self.red_approach_missing_t = 0.0
+                self._log(sim_t, 'Thay DEN DO phia truoc (y=%.0fpx) -> giam toc tien toi vach dung' % r_cy)
             return
 
         primary = None
@@ -1339,20 +1397,27 @@ class SmartCityController(object):
         if self.post_turn_align_rem_s > 0.0 or approaching_corner:
             target_v = min(target_v, v_corner)
         target_v = max(v_corner, min(v_straight, target_v))
+        if self.fsm_state == 'APPROACH_RED':
+            target_v = min(target_v, float(self.params.get('v_red_approach', 0.17)))
         rate = 1.4 if target_v > self._throttle else 3.0
         self._throttle += max(-rate * dt, min(rate * dt, target_v - self._throttle))
 
         steer, thr, sev = self.sense.filter_command(steer, self._throttle, lidar_state, dark_zone=dark_zone)
         cte = float(np.clip((pts[0, 0] - PROC_W * 0.5) / (PROC_W * 0.5), -1.0, 1.0))
-        mode = 'STRAIGHT_LOCK' if self.latched_sign == 'sign_go_straight' else (
-            'NO_ENTRY_STRAIGHT' if self.latched_sign == 'sign_no_entry' else (
-                'ARM_' + self.latched_sign.replace('sign_', '').upper() if self.latched_sign else (
-                    'YELLOW_FOLLOW' if using_yellow else 'LANE_FOLLOW'
+        if self.fsm_state == 'APPROACH_RED':
+            mode = 'APPROACH_RED'
+            out_latch = 'tl_red'
+        else:
+            mode = 'STRAIGHT_LOCK' if self.latched_sign == 'sign_go_straight' else (
+                'NO_ENTRY_STRAIGHT' if self.latched_sign == 'sign_no_entry' else (
+                    'ARM_' + self.latched_sign.replace('sign_', '').upper() if self.latched_sign else (
+                        'YELLOW_FOLLOW' if using_yellow else 'LANE_FOLLOW'
+                    )
                 )
             )
-        )
+            out_latch = self.latched_sign
         return {
             'found': True, 'cte': cte, 'steer': steer, 'throttle': thr,
-            'mode': mode, 'latched_sign': self.latched_sign,
+            'mode': mode, 'latched_sign': out_latch,
             'openings': openings, 'sense_event': sev,
         }

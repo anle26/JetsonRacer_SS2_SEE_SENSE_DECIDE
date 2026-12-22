@@ -33,6 +33,7 @@ SLIDER_SPECS = (
     ('bev_auto_turn_depth', 'BEV TU CUA khi cut (px)', 0.0, 180.0, 5.0),
     ('turn_steer_mag', 'BIEN DO lai khi re', 0.60, 1.00, 0.02),
     ('sign_min_x_frac', 'VUNG BIEN BEN PHAI (x>=)', 0.30, 0.80, 0.02),
+    ('red_stop_cy', 'DIEM DUNG den do (y_den)', 8.0, 60.0, 2.0),
     ('sign_exec_h', 'CHIEU CAO bien gan (px)', 16.0, 45.0, 1.0),
     ('yolo_conf', 'NGUONG tu tin YOLO SEE', 0.20, 0.75, 0.02),
     ('servo_limit', 'GOC LAI TOI DA', 0.50, 1.00, 0.05),
@@ -65,7 +66,7 @@ class SmartCityUI(object):
         w = self._widgets
         self.img_widget = w.Image(format='jpeg', width=640, height=280)
         self.status_html = w.HTML(
-            value='<b>SmartCity UI v2.16 (20 FPS + NO_ENTRY Straight-First + Inner-Sign)</b> | Chua mo camera | Driver: <code>%s</code> | Lane: <code>%s</code> | SEE: <code>%s</code>'
+            value='<b>SmartCity UI v2.17 (20 FPS + Red-Light Stop-Line + NO_ENTRY Straight)</b> | Chua mo camera | Driver: <code>%s</code> | Lane: <code>%s</code> | SEE: <code>%s</code>'
             % (self.engine.driver_kind, self.engine.lane_model.backend, self.engine.see_model.backend)
         )
         self.log_box = w.HTML(value='<pre style="font-size:11px;max-height:110px;overflow:auto;">San sang...</pre>')

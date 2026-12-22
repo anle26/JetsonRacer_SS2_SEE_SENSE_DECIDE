@@ -404,6 +404,34 @@ def test_fsm_see_sense_decide():
     assert o['mode'] == 'TURN_LEFT' and o['steer'] < -0.5, (
         'NO_ENTRY with straight closed MUST turn LEFT: %s' % o
     )
+
+    # 19. Den giao thong 2 pha (APPROACH_RED -> WAIT_RED dung dung truoc vach & van thay den + giu yen qua khoang tat!):
+    ctrl.reset()
+    ctrl.update_params({'red_stop_cy': 26.0, 'v_red_approach': 0.17, 'red_clear_s': 4.0})
+    # 19a. Den do o xa (cy=50px > 26px) -> vao APPROACH_RED (bo cham lai vach, KHONG dung qua xa!)
+    red_far = [{'class_id': 7, 'class_name': 'tl_red', 'conf': 0.85, 'h': 14.0, 'cx': 225.0, 'cy': 50.0}]
+    o = ctrl.step(road_str, red_far, 0.10, 23.0, ran_yolo=True)
+    assert o['mode'] == 'APPROACH_RED' and 0.0 < o['throttle'] <= 0.18, 'Far red must creep gently: %s' % o
+    # 19b. Xe tien sat vach, den do dang len y=22px <= 26px -> DUNG NGAY (WAIT_RED, throttle=0) truoc vach!
+    red_stop = [{'class_id': 7, 'class_name': 'tl_red', 'conf': 0.88, 'h': 18.0, 'cx': 258.0, 'cy': 22.0}]
+    o = ctrl.step(road_str, red_stop, 0.10, 23.1, ran_yolo=True)
+    assert o['mode'] == 'WAIT_RED' and o['throttle'] == 0.0, 'Must stop right at stop-line cy: %s' % o
+    # 19c. Khoang tat chuyen giao (0 box trong 2.5s < 4.0s) -> VAN DUNG YEN, KHONG vuot som!
+    for k in range(25):
+        o = ctrl.step(road_str, [], 0.10, 23.2 + k * 0.10, ran_yolo=True)
+        assert o['mode'] == 'WAIT_RED' and o['throttle'] == 0.0, 'Must hold through dark gap at step %d: %s' % (k, o)
+    # 19d. Den XANH bat sang -> chay tiep NGAY LAP TUC!
+    grn_on = [{'class_id': 9, 'class_name': 'tl_green', 'conf': 0.85, 'h': 20.0, 'cx': 258.0, 'cy': 18.0}]
+    o = ctrl.step(road_str, grn_on, 0.10, 25.8, ran_yolo=True)
+    assert o['mode'] == 'LANE_FOLLOW' and o['throttle'] > 0.0, 'Green light must resume immediately: %s' % o
+    # 19e. Luoi an toan: dang APPROACH_RED gan vach (cy=34px) ma den chuyen sang khoang tat -> DUNG NGAY!
+    ctrl.reset()
+    ctrl.update_params({'red_stop_cy': 26.0, 'red_clear_s': 4.0})
+    red_mid = [{'class_id': 7, 'class_name': 'tl_red', 'conf': 0.85, 'h': 17.0, 'cx': 242.0, 'cy': 34.0}]
+    o = ctrl.step(road_str, red_mid, 0.10, 26.0, ran_yolo=True)
+    assert o['mode'] == 'APPROACH_RED'
+    o = ctrl.step(road_str, [], 0.10, 26.1, ran_yolo=True)
+    assert o['mode'] == 'WAIT_RED' and o['throttle'] == 0.0, 'Dark gap right near stop line must stop safely: %s' % o
     print('[OK] test_fsm_see_sense_decide')
 
 

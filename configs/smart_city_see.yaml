@@ -77,7 +77,12 @@ smart_city:
   stop_hold_s: 3.2
   stop_cooldown_s: 6.0
   speed_limit_duration_s: 8.0
-  red_clear_s: 1.2
+  # Den giao thong: giam toc tien toi truoc vach (y_den <= 26px -> dung khit truoc vach & van thay ro den!)
+  # Cho qua khoang tat chuyen giao (red_clear_s=4.0s); vua bat den xanh -> chay ngay tuc thi!
+  red_clear_s: 4.0
+  red_stop_cy: 26.0
+  red_stop_cw_y: 188.0
+  v_red_approach: 0.17
 
   # Hook cho Bai 2 (SENSE) & Bai 3 (DECIDE)
   lidar_stop_dist_m: 0.32

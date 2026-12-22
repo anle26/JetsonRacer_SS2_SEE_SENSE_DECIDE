@@ -410,17 +410,21 @@ class SmartCityEngine(object):
             max_dt_up = max(0.03, 0.60 * dt)
             max_dt_dn = max(0.08, 3.0 * dt)
             self._sent_steer += max(-max_ds, min(max_ds, tgt_steer - self._sent_steer))
-            if cur_mode == 'POST_TURN_REVERSE':
-                # Chuoi Phanh -> Neutral -> Lui -> Dung can dut khoat cho ESC 2 nhip nhung khong vuot +-0.24
-                step_t = max(0.16, 4.0 * dt)
-            elif abs(tgt_thr) <= abs(self._sent_thr) and (tgt_thr * self._sent_thr >= 0.0):
-                # Giam ga ve 0 (du dang tien hay dang lui) -> dung dut khoat!
-                step_t = max_dt_dn
-            elif tgt_thr < 0.0:
-                step_t = max(0.05, 1.20 * dt)
+            if cur_mode in ('WAIT_RED', 'STOP_HOLD', 'CONFLICT_PAUSE') and tgt_thr == 0.0:
+                # Cat ga ve 0 TUC THI khi dung den do / STOP de xe dung khit truoc vach khong troi da!
+                self._sent_thr = 0.0
             else:
-                step_t = max_dt_up
-            self._sent_thr += max(-step_t, min(step_t, tgt_thr - self._sent_thr))
+                if cur_mode == 'POST_TURN_REVERSE':
+                    # Chuoi Phanh -> Neutral -> Lui -> Dung can dut khoat cho ESC 2 nhip nhung khong vuot +-0.24
+                    step_t = max(0.16, 4.0 * dt)
+                elif abs(tgt_thr) <= abs(self._sent_thr) and (tgt_thr * self._sent_thr >= 0.0):
+                    # Giam ga ve 0 (du dang tien hay dang lui) -> dung dut khoat!
+                    step_t = max_dt_dn
+                elif tgt_thr < 0.0:
+                    step_t = max(0.05, 1.20 * dt)
+                else:
+                    step_t = max_dt_up
+                self._sent_thr += max(-step_t, min(step_t, tgt_thr - self._sent_thr))
             out_steer = float(self._sent_steer)
             out_thr = float(self._sent_thr)
             self.driver.set(out_steer, out_thr)
@@ -500,6 +504,14 @@ class SmartCityEngine(object):
             cv2.line(panel1, (min_x_px, y_dash), (min_x_px, min(ph - 1, y_dash + 5)), (255, 220, 0), 1)
         cv2.putText(panel1, 'BIEN PHAI ->', (min(pw - 76, min_x_px + 3), 13),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.34, (255, 220, 0), 1, cv2.LINE_AA)
+        # Ve vach do ngang chi nguong y_den dung truoc vach khi dang gap den do!
+        cur_m_vis = self._last_ctrl.get('mode', '') if self._last_ctrl else ''
+        if cur_m_vis in ('APPROACH_RED', 'WAIT_RED'):
+            y_red = int(round(float(self.ctrl.params.get('red_stop_cy', 26.0))))
+            for xr in range(pw // 2, pw, 10):
+                cv2.line(panel1, (xr, y_red), (min(pw - 1, xr + 5), y_red), (40, 40, 255), 1)
+            cv2.putText(panel1, 'DUNG DEN DO', (pw - 82, min(ph - 4, y_red + 11)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.33, (60, 60, 255), 1, cv2.LINE_AA)
 
         prim = self.ctrl.last_primary_det
         prim_bb = prim.get('bbox') if isinstance(prim, dict) else None
