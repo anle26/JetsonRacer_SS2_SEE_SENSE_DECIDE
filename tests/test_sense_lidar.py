@@ -278,8 +278,9 @@ def test_pure_pyserial_rplidar_parser():
         b4 = (dq2 >> 8) & 0xFF
         return bytes(bytearray([b0, b1, b2, b3, b4]))
 
-    stream = bytearray(b'\xa5\x5a\x05\x00\x00\x40\x81')  # Standard SCAN descriptor
-    stream.append(0xFF)  # 1 byte rac de test auto-resync
+    # Them 5 byte rac o dau truoc descriptor de test `_find_descriptor` (chong loi FIFO sot byte!)
+    stream = bytearray(b'\x11\x22\x33\x44\x55\xa5\x5a\x05\x00\x00\x40\x81')  # Standard SCAN descriptor
+    stream.append(0xFF)  # 1 byte rac de test 3-packet resync
     for rev in range(2):
         for k in range(60):
             deg = k * 6.0
@@ -287,10 +288,16 @@ def test_pure_pyserial_rplidar_parser():
             stream.extend(_mk_pkt(k == 0, 15, deg, d))
     stream.extend(_mk_pkt(True, 15, 0.0, 0.55))  # Kich emit vong 2
 
+    holder = {}
+
     class _MockSerial(object):
         def __init__(self, data):
             self._buf = bytearray(data)
             self.dtr = True
+
+        @property
+        def in_waiting(self):
+            return len(self._buf)
 
         def write(self, _b):
             return len(_b)
@@ -309,7 +316,11 @@ def test_pure_pyserial_rplidar_parser():
         def close(self):
             pass
 
-    src = SerialRplidarSource(port='mock', baudrate=115200, serial_factory=lambda: _MockSerial(stream))
+    def _mk_ser():
+        holder['ser'] = _MockSerial(stream)
+        return holder['ser']
+
+    src = SerialRplidarSource(port='mock', baudrate=115200, external_power_switch=True, serial_factory=_mk_ser)
     src.start()
     try:
         fr, cnt = src.read(wait_s=1.5)
@@ -318,7 +329,9 @@ def test_pure_pyserial_rplidar_parser():
         assert v180[90] == 1 and abs(float(r180[90]) - 0.55) < 0.02
     finally:
         src.stop()
-    print('[OK] test_pure_pyserial_rplidar_parser (zero-install RPLIDAR A1/A2/A3/C1)')
+    # Cong tac vat ly ngoai -> stop() KHONG duoc dat dtr=True lam tat motor!
+    assert holder['ser'].dtr is False, 'external_power_switch=True khong duoc dat dtr=True khi stop!'
+    print('[OK] test_pure_pyserial_rplidar_parser (zero-install RPLIDAR + FIFO resync + cong tac ngoai)')
 
 
 def main():

@@ -11,6 +11,7 @@
     "odom_fallback_topic": "/odom",
     "port": "auto",
     "baudrate": 0,
+    "external_power_switch": true,
     "angle_offset_deg": 0.0,
     "invert_angle": false,
     "min_range_m": 0.12,

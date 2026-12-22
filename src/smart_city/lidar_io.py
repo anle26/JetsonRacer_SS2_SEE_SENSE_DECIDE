@@ -623,32 +623,58 @@ def _read_exact(ser, n, timeout_s=1.0):
     return bytes(buf)
 
 
+def _find_descriptor(ser, target_desc, timeout_s=1.2):
+    """Tim chinh xac 7-byte header SLAMTEC trong luong UART (bo qua byte rac con sot trong FIFO)."""
+    buf = bytearray()
+    tlen = len(target_desc)
+    deadline = time.monotonic() + float(timeout_s)
+    while time.monotonic() < deadline:
+        avail = getattr(ser, 'in_waiting', 0)
+        chunk = ser.read(max(1, min(64, avail)) if avail else 1)
+        if chunk:
+            buf.extend(chunk)
+            idx = buf.find(target_desc)
+            if idx >= 0:
+                return bytes(buf[idx + tlen:])
+            if len(buf) > 512:
+                del buf[:-tlen]
+        else:
+            time.sleep(0.005)
+    return None
+
+
 def probe_rplidar_serial(port, baudrate):
     """Thu ket noi & gui lenh GET_INFO (`A5 50`) de xac nhan dung RPLIDAR A1/A2/A3/C1."""
     import serial
 
     ser = None
+    info_desc = b'\xa5\x5a\x14\x00\x00\x00\x04'
     try:
-        ser = serial.Serial(port, int(baudrate), timeout=0.25)
-        ser.dtr = False
-        time.sleep(0.05)
-        ser.write(b'\xa5\x25')  # STOP
-        time.sleep(0.05)
+        ser = serial.Serial(port, int(baudrate), timeout=0.05)
+        try:
+            ser.dtr = False
+        except Exception:
+            pass
+        # Gui STOP va doi 0.15s xa sach byte scan cu con sot trong FIFO (khac phuc loi INFO: None khi mo lai!)
+        ser.write(b'\xa5\x25')
+        time.sleep(0.15)
         ser.reset_input_buffer()
         ser.write(b'\xa5\x50')  # GET_INFO
-        desc = _read_exact(ser, 7, timeout_s=0.5)
-        if len(desc) == 7 and desc[0:2] == b'\xa5\x5a' and desc[6:7] == b'\x04':
-            payload = _read_exact(ser, 20, timeout_s=0.5)
-            if len(payload) == 20:
-                b_arr = bytearray(payload)
-                return {
-                    'port': port,
-                    'baudrate': int(baudrate),
-                    'model': int(b_arr[0]),
-                    'fw_minor': int(b_arr[1]),
-                    'fw_major': int(b_arr[2]),
-                    'hw': int(b_arr[3]),
-                }
+        rem = _find_descriptor(ser, info_desc, timeout_s=0.7)
+        if rem is None:
+            return None
+        need = 20 - len(rem)
+        payload = rem + (_read_exact(ser, need, timeout_s=0.5) if need > 0 else b'')
+        if len(payload) >= 20:
+            b_arr = bytearray(payload[:20])
+            return {
+                'port': port,
+                'baudrate': int(baudrate),
+                'model': int(b_arr[0]),
+                'fw_minor': int(b_arr[1]),
+                'fw_major': int(b_arr[2]),
+                'hw': int(b_arr[3]),
+            }
     except Exception:
         return None
     finally:
@@ -695,21 +721,32 @@ def parse_rplidar_packet5(pkt5):
     inv_new = bool((b0 >> 1) & 0x01)
     if (new_scan == inv_new) or ((b1 & 0x01) != 1):
         return False, False, 0, 0.0, 0.0
-    quality = int(b0 >> 2)
     angle_deg_cw = float((b2 << 7) | (b1 >> 1)) / 64.0
+    if angle_deg_cw > 360.5:
+        return False, False, 0, 0.0, 0.0
+    quality = int(b0 >> 2)
     dist_m = float(b3 | (b4 << 8)) / 4000.0
     return True, new_scan, quality, angle_deg_cw, dist_m
 
 
 class SerialRplidarSource(object):
-    """Doc truc tiep SLAMTEC RPLIDAR (A1/A2/A3/C1) bang `pyserial` thuan — KHONG can ROS, KHONG can cai `rplidar`!"""
+    """Doc truc tiep SLAMTEC RPLIDAR (A1/A2/A3/C1) bang `pyserial` thuan — KHONG can ROS!
 
-    def __init__(self, port='auto', baudrate=0, serial_factory=None):
+    Ho tro `external_power_switch=True` (cong tac nguon vat ly ngoai):
+      - Phan mem CHI ket noi / ngat luong du lieu scan (`A5 20` / `A5 25`),
+      - KHONG dat `dtr = True` hay tat motor bang PWM=0 khi ngat ket noi!
+    """
+
+    def __init__(self, port='auto', baudrate=0, external_power_switch=True,
+                 serial_factory=None):
         self.port = str(port or 'auto')
         self.baudrate = int(baudrate or 0)
-        self._serial_factory = serial_factory  # Dung cho unit test gia lap
+        self.external_power_switch = bool(external_power_switch)
+        self._serial_factory = serial_factory
         self.backend = 'serial'
         self.device_info = None
+        self.last_valid_hits = 0
+        self.last_raw_pkts = 0
         self._lock = threading.Lock()
         self._latest = None
         self._count = 0
@@ -728,85 +765,119 @@ class SerialRplidarSource(object):
             info = auto_detect_rplidar(preferred_port=self.port, preferred_baud=self.baudrate)
             if info is None:
                 raise IOError(
-                    'Khong tim thay RPLIDAR tren /dev/ttyUSB* hoac /dev/ttyACM*! '
-                    'Hay kiem tra: (1) Bat cong tac nguon LiDAR (dau phai quay), '
-                    '(2) Cam chac day USB RPLIDAR vao Jetson (`ls /dev/ttyUSB*` phai thay thiet bi CP210x).'
+                    'Khong tim thay RPLIDAR! Hay kiem tra: '
+                    '(1) Da BAT cong tac nguon vat ly LiDAR chua (dau phai dang quay), '
+                    '(2) Day USB LiDAR cam chac vao Jetson.'
                 )
             self.device_info = info
             self.port = info['port']
             self.baudrate = info['baudrate']
-            self._ser = _pyserial.Serial(self.port, self.baudrate, timeout=0.25)
+            self._ser = _pyserial.Serial(self.port, self.baudrate, timeout=0.05)
 
-        # Khoi dong dong co & bat dau che do Standard Scan (`A5 20`)
         try:
             self._ser.dtr = False
         except Exception:
             pass
-        time.sleep(0.05)
-        self._ser.write(b'\xa5\x25')  # STOP
-        time.sleep(0.05)
-        if self.device_info and int(self.device_info.get('model', 0)) >= 0x20:
+        self._ser.write(b'\xa5\x25')  # STOP de don luong cu
+        time.sleep(0.15)
+        if (not self.external_power_switch) and self.device_info and int(self.device_info.get('model', 0)) >= 0x20:
             self._ser.write(_rplidar_pwm_cmd(660))
             time.sleep(0.15)
-        else:
-            time.sleep(0.25)
         self._ser.reset_input_buffer()
         self._ser.write(b'\xa5\x20')  # START STANDARD SCAN
 
-        desc = _read_exact(self._ser, 7, timeout_s=1.5)
-        if len(desc) != 7 or desc[0:2] != b'\xa5\x5a' or desc[6:7] != b'\x81':
+        scan_desc = b'\xa5\x5a\x05\x00\x00\x40\x81'
+        rem = _find_descriptor(self._ser, scan_desc, timeout_s=1.5)
+        if rem is None:
             self.stop()
-            raise IOError('RPLIDAR (%s @ %d) khong tra ve descriptor SCAN hop le (%s)' % (
-                self.port, self.baudrate, repr(desc)))
+            raise IOError('RPLIDAR (%s @ %d) khong phan hoi lenh SCAN (`A5 20`). '
+                          'Kiem tra cong tac vat ly LiDAR da bat chua!' % (self.port, self.baudrate))
 
-        print('[LIDAR] Ket noi RPLIDAR truc tiep %s @ %d baud (model=0x%02x)!' % (
-            self.port, self.baudrate, int(self.device_info.get('model', 0))))
+        print('[LIDAR] Ket noi RPLIDAR %s @ %d baud (model=0x%02x, cong_tac_ngoai=%s)!' % (
+            self.port, self.baudrate, int(self.device_info.get('model', 0)), self.external_power_switch))
+        self._init_rem = rem
         self._stopped = False
         self._thread = threading.Thread(target=self._loop)
         self._thread.daemon = True
         self._thread.start()
         return self
 
-    def _emit_scan(self, bins):
+    def _emit_scan(self, bins, n_raw, n_valid):
         with self._lock:
             self._count += 1
+            self.last_raw_pkts = int(n_raw)
+            self.last_valid_hits = int(n_valid)
             self._latest = LidarFrame(
                 ts_unix=time.time(), ts_mono=time.monotonic(),
                 angle_min=-math.pi, angle_max=math.pi - math.radians(1.0),
                 angle_increment=math.radians(1.0),
-                range_min=0.12, range_max=6.0, ranges=bins.copy(), seq=self._count,
+                range_min=0.12, range_max=12.0, ranges=bins.copy(), seq=self._count,
             )
 
     def _loop(self):
-        buf = bytearray()
+        buf = bytearray(getattr(self, '_init_rem', b'') or b'')
         bins = np.full(360, np.inf, dtype=np.float32)
-        n_pts = 0
+        n_raw = 0
+        n_valid = 0
+        prev_deg = -1.0
+        synced = False
+        last_emit_t = time.monotonic()
         try:
             while not self._stopped:
-                chunk = self._ser.read(250)
-                if not chunk:
-                    continue
-                buf.extend(chunk)
+                avail = getattr(self._ser, 'in_waiting', 0)
+                to_read = max(50, min(1000, avail)) if avail else 120
+                chunk = self._ser.read(to_read)
+                if chunk:
+                    buf.extend(chunk)
                 pos = 0
                 blen = len(buf)
                 while pos + 5 <= blen:
+                    if not synced:
+                        # Yeu cau 3 goi 5-byte hop le lien tiep de chong bat nham byte rac!
+                        if pos + 15 > blen:
+                            break
+                        p1 = parse_rplidar_packet5(buf[pos:pos + 5])
+                        p2 = parse_rplidar_packet5(buf[pos + 5:pos + 10])
+                        p3 = parse_rplidar_packet5(buf[pos + 10:pos + 15])
+                        if p1[0] and p2[0] and p3[0]:
+                            synced = True
+                        else:
+                            pos += 1
+                            continue
+
                     ok, new_scan, quality, deg_cw, dm = parse_rplidar_packet5(buf[pos:pos + 5])
                     if not ok:
+                        synced = False
                         pos += 1
                         continue
                     pos += 5
-                    if new_scan and n_pts >= 30:
-                        self._emit_scan(bins)
+                    wrapped = (prev_deg > 300.0 and deg_cw < 60.0)
+                    now_m = time.monotonic()
+                    if (new_scan or wrapped) and n_raw >= 30:
+                        self._emit_scan(bins, n_raw, n_valid)
                         bins.fill(np.inf)
-                        n_pts = 0
+                        n_raw = 0
+                        n_valid = 0
+                        last_emit_t = now_m
+                    elif n_raw >= 40 and (now_m - last_emit_t) >= 0.35:
+                        self._emit_scan(bins, n_raw, n_valid)
+                        bins.fill(np.inf)
+                        n_raw = 0
+                        n_valid = 0
+                        last_emit_t = now_m
+
+                    prev_deg = deg_cw
+                    n_raw += 1
                     if quality > 0 and dm >= 0.05:
                         deg_ccw = ((-deg_cw + 180.0) % 360.0) - 180.0
                         bi = int(round(deg_ccw + 180.0)) % 360
                         if dm < bins[bi]:
                             bins[bi] = dm
-                        n_pts += 1
+                        n_valid += 1
                 if pos > 0:
                     del buf[:pos]
+                if not chunk:
+                    time.sleep(0.003)
         except Exception as exc:
             if not self._stopped:
                 self.error = exc
@@ -832,10 +903,12 @@ class SerialRplidarSource(object):
             self._thread.join(timeout=1.5)
         if self._ser is not None:
             try:
-                self._ser.write(b'\xa5\x25')  # STOP
-                if self.device_info and int(self.device_info.get('model', 0)) >= 0x20:
-                    self._ser.write(_rplidar_pwm_cmd(0))
-                self._ser.dtr = True
+                self._ser.write(b'\xa5\x25')  # Chi tam dung luong scan
+                time.sleep(0.05)
+                if not self.external_power_switch:
+                    if self.device_info and int(self.device_info.get('model', 0)) >= 0x20:
+                        self._ser.write(_rplidar_pwm_cmd(0))
+                    self._ser.dtr = True
             except Exception:
                 pass
             try:
@@ -983,6 +1056,7 @@ def build_lidar_source(kind='udp', cfg=None, **kwargs):
         return SerialRplidarSource(
             port=kwargs.get('serial_port', lcfg.get('port', 'auto')),
             baudrate=kwargs.get('baudrate', lcfg.get('baudrate', 0)),
+            external_power_switch=bool(kwargs.get('external_power_switch', lcfg.get('external_power_switch', True))),
         )
     if k == 'synthetic':
         return SyntheticLidarSource(

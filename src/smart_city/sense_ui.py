@@ -182,18 +182,18 @@ class SenseLidarUI(object):
         self.status_html = w.HTML(
             value=(
                 '<div style="padding:6px 10px;border-radius:6px;background:#e2e8f0;color:#0f172a;font-weight:600;">'
-                'BAI 2 - SENSE (Thuan LiDAR 2D) | Chua mo LiDAR | Source: <code>%s</code> | Drive: <code>%s</code>'
-                '</div>' % (self.lidar_source_kind, self.drive_mode)
+                'BAI 2 - SENSE (Thuan LiDAR 2D) | Bat cong tac vat ly LiDAR truoc, roi bam [1. KET NOI LIDAR]'
+                '</div>'
             )
         )
-        self.log_box = w.HTML(value='<pre style="font-size:11px;max-height:110px;overflow:auto;">San sang (bat slam.launch + start_lidar_bridge.sh truoc khi bam 1. MO LIDAR)...</pre>')
+        self.log_box = w.HTML(value='<pre style="font-size:11px;max-height:110px;overflow:auto;">Bat cong tac nguon vat ly LiDAR (dau quay deu) -> bam [1. KET NOI LIDAR]...</pre>')
 
-        # Hang nut chinh (giong nhip thao tac Tab 1 SEE!)
-        self.btn_open = w.Button(description='1. MO LIDAR', button_style='info')
+        # Hang nut chinh (giong nhip thao tac Tab 1 SEE! Cong tac vat ly bat/tat nguon LiDAR rieng)
+        self.btn_open = w.Button(description='1. KET NOI LIDAR', button_style='info')
         self.btn_auto = w.Button(description='2. CHAY SENSE (TU HANH)', button_style='success', disabled=True)
         self.btn_stop = w.Button(description='DUNG', button_style='warning', disabled=True)
         self.btn_estop = w.Button(description='DUNG KHAN CAP', button_style='danger')
-        self.btn_close_lidar = w.Button(description='DONG LIDAR', button_style='', disabled=True)
+        self.btn_close_lidar = w.Button(description='NGAT KET NOI', button_style='', disabled=True)
         self.btn_save = w.Button(description='LUU CONFIG SENSE', button_style='primary')
 
         self.btn_open.on_click(self._on_open_lidar)
@@ -428,11 +428,13 @@ class SenseLidarUI(object):
             self._thread = threading.Thread(target=self._loop)
             self._thread.daemon = True
             self._thread.start()
-            self._log('Da mo nguon LiDAR (%s)!' % src_kind)
+            dev_info = getattr(self.source, 'device_info', None)
+            extra_s = (' [%s @ %d]' % (dev_info['port'], dev_info['baudrate'])) if dev_info else ''
+            self._log('Da ket noi luong LiDAR (%s%s)!' % (src_kind, extra_s))
             self.status_html.value = (
                 '<div style="padding:6px 10px;border-radius:6px;background:#fef3c7;color:#92400e;font-weight:600;">'
-                'LIDAR DA MO (DANG DUNG) | Source=%s | Drive=%s — Bam [2. CHAY SENSE] de chay thi.'
-                '</div>' % (src_kind, self.dd_drive.value)
+                'DA KET NOI LIDAR%s (DANG DUNG) | Drive=%s — Bam [2. CHAY SENSE] hoac sang [Thu Data].'
+                '</div>' % (extra_s, self.dd_drive.value)
             )
         except Exception as exc:
             self._log('LOI mo LiDAR: %s' % exc)
@@ -668,15 +670,16 @@ class SenseLidarUI(object):
                 hz = (len(self._scan_dts) / sum(self._scan_dts)) if self._scan_dts and sum(self._scan_dts) > 0 else 0.0
                 rec_n = self.writer.n_written if (self.recording and self.writer is not None) else 0
                 radar = render_radar_bgr(
-                    r360, v360, size=360, max_range_m=2.4,
+                    r360, v360, size=360, max_range_m=3.2,
                     vehicle_len_m=float(self.vcfg.get('length_m', 0.25)),
                     vehicle_wid_m=float(self.vcfg.get('width_m', 0.16)),
                     stop_dist_m=float(self.nav.params['reverse_trigger_m']),
                     avoid_dist_m=float(self.nav.params['avoid_dist_m']),
                     steer_cmd=use_s, throttle_cmd=use_t, target_angle_deg=target_deg,
                     status_lines=[
-                        'F=%.2fm L=%.2fm R=%.2fm B=%.2fm | %.1fHz' % (
-                            st['min_front_m'], st['min_left_m'], st['min_right_m'], st['min_back_m'], hz),
+                        'F=%.2fm L=%.2fm R=%.2fm B=%.2fm | %.1fHz (%d pts)' % (
+                            st['min_front_m'], st['min_left_m'], st['min_right_m'], st['min_back_m'],
+                            hz, int((v360 > 0).sum())),
                         '%s | S=%.1fm | REC=%s(%d) | lai=%+.2f ga=%+.2f' % (
                             nav_mode, travel_m, 'ON' if self.recording else 'OFF', rec_n, use_s, use_t),
                     ],
