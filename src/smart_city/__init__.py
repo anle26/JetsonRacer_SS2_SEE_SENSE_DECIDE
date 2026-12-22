@@ -8,7 +8,7 @@ from .decide import AckermannParkingSpec, DecideConflictArbitrator
 from .lane_model import LaneRoadModel
 from .preprocess import SeeImagePreprocessor
 from .see_model import SEE_CLASSES, SeeYoloModel
-from .sense import LidarState, SenseObstacleFilter
+from .sense import LidarGapNavigator, LidarState, SenseObstacleFilter
 
 __all__ = [
     'SEE_CLASSES',
@@ -17,6 +17,7 @@ __all__ = [
     'SeeYoloModel',
     'LidarState',
     'SenseObstacleFilter',
+    'LidarGapNavigator',
     'DecideConflictArbitrator',
     'AckermannParkingSpec',
     'SmartCityController',

@@ -8,7 +8,7 @@ build/
 dist/
 *.egg-info/
 
-# Logs, video & captured snapshots (luu cuc bo / nop BTC, khong push Git)
+# Logs, video, rosbags, LiDAR datasets & SLAM maps (luu cuc bo / copy ve PC, KHONG push Git)
 logs/
 reports/
 outputs/
@@ -17,8 +17,16 @@ datasets/
 *.log
 *.avi
 *.mp4
+*.bag
+*.bag.active
+*.npz
+*.pgm
 *.zip
 *.tar.gz
+
+# Local per-vehicle tuned/calibrated configs (tranh bi ghi de khi `git reset --hard`)
+configs/*_tuned.*
+configs/*_local.*
 
 # Model weights & local TensorRT engines
 models/*
@@ -34,6 +42,7 @@ models/*
 !models/lane_road_only_fast.onnx
 !models/yolov5nu_see_416.onnx
 !models/yolov8n_see_416.onnx
+!models/sense_lidar_*.onnx
 
 # Virtual envs, IDE & OS junk
 .venv/

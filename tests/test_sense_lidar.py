@@ -1,0 +1,272 @@
+# -*- coding: utf-8 -*-
+"""Kiem thu tu dong cho Bai 2 - SENSE (Thuan LiDAR) & Giao dien 2 Tab (SEE + SENSE).
+
+    python tests/test_sense_lidar.py
+
+Python 3.6 compatible.
+"""
+
+from __future__ import print_function
+
+import io
+import json
+import math
+import os
+import shutil
+import socket
+import sys
+import tempfile
+import time
+
+import numpy as np
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, 'src'))
+sys.path.insert(0, os.path.join(ROOT, 'tools'))
+
+from smart_city.lidar_io import (  # noqa: E402
+    UdpLidarSource,
+    canonical_angles_deg,
+    load_lidar_session,
+    load_sense_config,
+    pack_cmd_vel_udp,
+    pack_lidar_udp_packet,
+    resample_scan_minpool,
+    unpack_cmd_vel_udp,
+    unpack_lidar_udp_packet,
+)
+from smart_city.sense import LidarGapNavigator  # noqa: E402
+from smart_city.ui import SmartCityHubUI  # noqa: E402
+import check_lidar_calib  # noqa: E402
+import collect_lidar_data  # noqa: E402
+import inspect_lidar_dataset  # noqa: E402
+
+
+# =============================================================================
+# FAKE IPYWIDGETS (test giao dien 2 Tab khong can mo trinh duyet / Jupyter)
+# =============================================================================
+
+class _FakeWidget(object):
+    def __init__(self, *args, **kwargs):
+        self._cbs = []
+        self._click_cbs = []
+        self._value = args[0] if args else kwargs.get('value', None)
+        self._selected_index = kwargs.get('selected_index', 0)
+        self.disabled = kwargs.get('disabled', False)
+        self.description = kwargs.get('description', '')
+        self.button_style = kwargs.get('button_style', '')
+        self.children = list(kwargs.get('children', []))
+        self.titles = {}
+        self.axes = []
+        for k, v in kwargs.items():
+            if k not in ('value', 'selected_index', 'children'):
+                setattr(self, k, v)
+
+    @property
+    def value(self):
+        return self._value
+
+    @value.setter
+    def value(self, v):
+        old = self._value
+        self._value = v
+        for cb, name in self._cbs:
+            if name in (None, 'value'):
+                cb({'old': old, 'new': v})
+
+    @property
+    def selected_index(self):
+        return self._selected_index
+
+    @selected_index.setter
+    def selected_index(self, idx):
+        old = self._selected_index
+        self._selected_index = int(idx)
+        for cb, name in self._cbs:
+            if name in (None, 'selected_index'):
+                cb({'old': old, 'new': self._selected_index})
+
+    def observe(self, cb, names=None):
+        self._cbs.append((cb, names))
+
+    def on_click(self, cb):
+        self._click_cbs.append(cb)
+
+    def click(self):
+        for cb in self._click_cbs:
+            cb(self)
+
+    def set_title(self, idx, title):
+        self.titles[int(idx)] = str(title)
+
+
+class _FakeWidgetsMod(object):
+    Image = _FakeWidget
+    HTML = _FakeWidget
+    Button = _FakeWidget
+    FloatSlider = _FakeWidget
+    Dropdown = _FakeWidget
+    Checkbox = _FakeWidget
+    Text = _FakeWidget
+    ToggleButtons = _FakeWidget
+    Controller = _FakeWidget
+    Layout = _FakeWidget
+    HBox = staticmethod(lambda children=(), **kw: _FakeWidget(children=children, **kw))
+    VBox = staticmethod(lambda children=(), **kw: _FakeWidget(children=children, **kw))
+    Tab = staticmethod(lambda children=(), **kw: _FakeWidget(children=children, **kw))
+
+
+# =============================================================================
+# TESTS
+# =============================================================================
+
+def test_minpool_and_udp():
+    n_raw = 720
+    raw = np.full(n_raw, 3.0, dtype=np.float32)
+    ang = np.linspace(-math.pi, math.pi, n_raw, endpoint=False)
+    raw[int(np.argmin(np.abs(ang)))] = 0.62  # 1 tia duy nhat (chan khung sat 2cm)
+    r180, v180 = resample_scan_minpool(raw, -math.pi, 2.0 * math.pi / n_raw, n_beams=180)
+    assert v180[90] == 1 and abs(float(r180[90]) - 0.62) < 1e-4
+
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(('127.0.0.1', 0))
+    port = s.getsockname()[1]
+    s.close()
+    src = UdpLidarSource(host='127.0.0.1', port=port, cmd_port=port + 1).start()
+    tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        pkt = pack_lidar_udp_packet(
+            3, 1700000001.0, -math.pi, math.pi, 2.0 * math.pi / 360.0, 0.12, 6.0,
+            np.full(360, 1.5, dtype=np.float32), odom=[0.5, 0.2, 0.1, 0.2, 0.0], odom_valid=True,
+        )
+        assert unpack_lidar_udp_packet(pkt).seq == 3
+        tx.sendto(pkt, ('127.0.0.1', port))
+        fr, cnt = src.read(wait_s=1.0)
+        assert fr is not None and cnt >= 1 and fr.odom_valid
+        _ts, lx, az = unpack_cmd_vel_udp(pack_cmd_vel_udp(0.22, -0.8))
+        assert abs(lx - 0.22) < 1e-5 and abs(az - (-0.8)) < 1e-5
+    finally:
+        tx.close()
+        src.stop()
+    print('[OK] test_minpool_and_udp')
+
+
+def test_lidar_gap_navigator():
+    nav = LidarGapNavigator()
+    ang = canonical_angles_deg(180)
+    v = np.ones(180, dtype=np.uint8)
+
+    # 1. Vat can ben PHAI (-30..+10 deg) -> phai lai sang TRAI (steer < 0)!
+    r_obs_right = np.full(180, 2.0, dtype=np.float32)
+    r_obs_right[(ang >= -35.0) & (ang <= 10.0)] = 0.45
+    o1 = nav.step(r_obs_right, v, 0.1, 0.1)
+    assert o1['steer'] < -0.15 and o1['throttle'] > 0.0, 'Phai ne sang TRAI: %s' % o1
+
+    # 2. Ngo cut / sat tuong (min_front = 0.18m < 0.23m) + ben TRAI rong -> kich hoat REVERSE_RECOVERY!
+    nav.reset()
+    r_dead = np.full(180, 0.30, dtype=np.float32)
+    r_dead[np.abs(ang) <= 30.0] = 0.18
+    r_dead[(ang >= 45.0) & (ang <= 100.0)] = 1.50  # ben trai rong
+    o2 = nav.step(r_dead, v, 0.1, 1.0)
+    assert o2['mode'] == 'REVERSE_RECOVERY' and o2['throttle'] < 0.0
+    # Sau pha phanh + neutral (>0.28s) -> lui be lai PHAI (+steer) de quay mui sang TRAI
+    for k in range(4):
+        o3 = nav.step(r_dead, v, 0.1, 1.1 + k * 0.1)
+    assert o3['mode'] == 'REVERSE_RECOVERY' and o3['throttle'] < 0.0 and o3['steer'] > 0.3
+
+    # 3. Theo doi hoan thanh 1 vong quay ve diem xuat phat (0, 0)
+    nav.reset()
+    nav.update_params({'loop_min_dist_m': 2.0, 'loop_goal_radius_m': 0.35, 'stop_at_loop_end': 1.0})
+    r_open = np.full(180, 2.0, dtype=np.float32)
+    pts = [(0.0, 0.0), (0.4, 0.0), (0.8, 0.0), (1.1, 0.3), (0.8, 0.6), (0.4, 0.5), (0.1, 0.1)]
+    for i, (px, py) in enumerate(pts):
+        o_lp = nav.step(r_open, v, 0.1, 2.0 + i * 0.1, odom=np.array([px, py, 0.0, 0.2, 0.0]), odom_valid=True)
+    assert o_lp['loop_completed'] is True and o_lp['mode'] == 'LOOP_DONE' and o_lp['throttle'] == 0.0
+    print('[OK] test_lidar_gap_navigator (FTG avoid + reverse recovery + loop tracker)')
+
+
+def test_cli_calib_collect_inspect():
+    tmp = tempfile.mkdtemp(prefix='sc_sense_cli_')
+    try:
+        tuned_p = os.path.join(tmp, 'sense_tuned.json')
+        rc1 = check_lidar_calib.main([
+            '--source', 'synthetic', '--sim-offset-deg', '180.0',
+            '--calibrate-front', '--known-dist', '0.50', '--thin-test',
+            '--seconds', '1.1', '--save-config', '--save-to', tuned_p, '--no-radar',
+        ])
+        assert rc1 == 0 and os.path.isfile(tuned_p)
+        saved = json.load(io.open(tuned_p, 'r', encoding='utf-8'))
+        off = float(saved['lidar']['angle_offset_deg'])
+        assert abs(((off - 180.0 + 180.0) % 360.0) - 180.0) < 3.0
+
+        data_dir = os.path.join(tmp, 'data')
+        rc2 = collect_lidar_data.main([
+            '--source', 'synthetic', '--out', data_dir,
+            '--vehicle-id', 'jetracer_01', '--scenario', 'clean', '--seconds', '1.2',
+        ])
+        assert rc2 == 0
+        sessions = inspect_lidar_dataset.find_sessions(data_dir)
+        assert len(sessions) == 1
+        _m, d = load_lidar_session(sessions[0])
+        assert d['ranges_180'].shape[1] == 180 and d['ranges_180'].shape[0] >= 8
+
+        rc3 = inspect_lidar_dataset.main(['--data', data_dir, '--save-previews'])
+        assert rc3 == 0 and os.path.isfile(os.path.join(sessions[0], 'preview.png'))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print('[OK] test_cli_calib_collect_inspect')
+
+
+def test_unified_two_tab_ui():
+    hub = SmartCityHubUI(
+        driver_kind='dryrun',
+        source_kind='synthetic',
+        overrides=(os.path.join(ROOT, 'configs', 'smart_city_see.yaml'),),
+        lidar_source='synthetic',
+        sense_drive_mode='dryrun',
+        default_tab=0,
+        widgets_mod=_FakeWidgetsMod,
+    )
+    try:
+        # 1. Kiem tra 2 Tab: Tab 0 = Bai 1 SEE, Tab 1 = Bai 2 SENSE
+        assert hub.tabs.selected_index == 0
+        assert 'SEE' in hub.tabs.titles[0] and 'SENSE' in hub.tabs.titles[1]
+        assert hub.sense_ui.shared_driver is hub.see_ui.engine.driver
+
+        # 2. Gia lap dang ARM Tab 1 -> chuyen sang Tab 2 PHAI tu dong DISARM Tab 1!
+        hub.see_ui.engine.arm()
+        assert hub.see_ui.is_armed is True
+        hub.switch_tab(1)
+        assert hub.tabs.selected_index == 1
+        assert hub.see_ui.is_armed is False, 'Chuyen sang Tab 2 phai tu dong DISARM Tab 1!'
+
+        # 3. Mo LiDAR o Tab 2 (synthetic) + chay tu hanh + chuyen nguoc ve Tab 1 -> PHAI tu dong DISARM Tab 2!
+        hub.sense_ui.chk_run_bag.value = False
+        hub.sense_ui._on_open_lidar()
+        hub.sense_ui._on_start_auto()
+        time.sleep(0.35)
+        assert hub.sense_ui.is_armed is True
+        hub.switch_tab(0)
+        assert hub.sense_ui.is_armed is False, 'Chuyen ve Tab 1 phai tu dong DISARM Tab 2!'
+
+        # 4. Global E-STOP tat dong thoi ca 2 Tab
+        hub.see_ui.engine.arm()
+        hub.sense_ui._on_start_auto()
+        hub._on_global_estop()
+        assert hub.see_ui.is_armed is False and hub.sense_ui.is_armed is False
+    finally:
+        hub.close()
+    print('[OK] test_unified_two_tab_ui (Tab 1 SEE <-> Tab 2 SENSE interlock + Global E-STOP)')
+
+
+def main():
+    test_minpool_and_udp()
+    test_lidar_gap_navigator()
+    test_cli_calib_collect_inspect()
+    test_unified_two_tab_ui()
+    print('\n=== TAT CA 4/4 TEST BAI 2 SENSE & GIAO DIEN 2 TAB PASS 100%! ===')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

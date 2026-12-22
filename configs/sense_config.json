@@ -1,16 +1,76 @@
 {
+  "mode": "lidar_only",
+  "description": "Cau hinh Bai 2 - SENSE (Thuan LiDAR 2D, JetRacer FA2026 Smart City)",
   "lidar": {
+    "source": "udp",
+    "udp_host": "127.0.0.1",
+    "udp_port": 5005,
+    "cmd_vel_port": 5006,
+    "scan_topic": "/scan",
+    "odom_topic": "/odom_ekf",
+    "odom_fallback_topic": "/odom",
     "port": "/dev/ttyUSB0",
     "baudrate": 115200,
     "angle_offset_deg": 0.0,
+    "invert_angle": false,
     "min_range_m": 0.12,
     "max_range_m": 4.0,
+    "canonical_beams": 180,
+    "archive_beams": 360,
     "front_cone_deg": [-35.0, 35.0],
     "left_cone_deg": [35.0, 105.0],
     "right_cone_deg": [-105.0, -35.0],
-    "stop_dist_m": 0.32,
-    "avoid_dist_m": 0.75,
-    "corridor_wall_target_m": 0.30
+    "stop_dist_m": 0.24,
+    "avoid_dist_m": 0.72,
+    "corridor_wall_target_m": 0.26
+  },
+  "sense_nav": {
+    "policy": "ftg",
+    "onnx_model": "",
+    "v_cruise": 0.24,
+    "v_turn": 0.18,
+    "v_reverse": 0.22,
+    "steer_limit": 0.90,
+    "steer_gain": 1.15,
+    "bubble_radius_m": 0.16,
+    "disparity_thresh_m": 0.20,
+    "fov_deg": 110.0,
+    "wall_keep_dist_m": 0.20,
+    "wall_repulse_gain": 0.45,
+    "reverse_trigger_m": 0.23,
+    "reverse_duration_s": 0.70,
+    "loop_min_dist_m": 8.0,
+    "loop_goal_radius_m": 0.45,
+    "stop_at_loop_end": false
+  },
+  "vehicle_geometry": {
+    "length_m": 0.25,
+    "width_m": 0.16,
+    "wheelbase_m": 0.165,
+    "max_steer_deg": 35.0,
+    "lidar_x_offset_m": 0.0,
+    "lidar_height_m": 0.15
+  },
+  "sensor_profile": {
+    "calibrated": false,
+    "vehicle_id": "jetracer_01",
+    "measured_hz": 0.0,
+    "raw_beam_count": 0,
+    "range_noise_std_m": 0.015,
+    "dropout_rate": 0.02,
+    "range_bias_m": 0.0
+  },
+  "collection": {
+    "out_dir": "data/sense_lidar",
+    "maps_dir": "data/sense_maps",
+    "max_linear_vel_mps": 0.45,
+    "max_angular_vel_radps": 2.2,
+    "steering_deadzone": 0.06,
+    "throttle_deadzone": 0.06,
+    "steering_expo": 0.40,
+    "steering_max": 0.85,
+    "throttle_min": 0.12,
+    "throttle_max": 0.30
   },
   "dark_zone": {
     "mean_luma_thresh": 45.0,
@@ -19,10 +79,7 @@
     "max_throttle": 0.16
   },
   "low_obstacle_camera": {
-    "enabled": true,
-    "roi_bev_y_range": [120, 225],
-    "min_hole_area_px": 450,
-    "confirm_frames": 3,
-    "ignore_crosswalk": true
+    "enabled": false,
+    "note": "BTC thong bao Bai 2 SENSE chi dung LiDAR."
   }
 }

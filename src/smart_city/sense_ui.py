@@ -1,0 +1,696 @@
+# -*- coding: utf-8 -*-
+"""Tab 2 — Giao dien Bai 2 SENSE (Thuan LiDAR 2D: Chay thi Tu hanh + Thu Data + Map SLAM).
+
+Thiet ke de nhung truc tiep vao `SmartCityHubUI` (Tab 2 ngay ben canh Tab 1 SEE),
+hoac mo doc lap khi test rieng Bai 2.
+
+Python 3.6 compatible.
+"""
+
+from __future__ import print_function
+
+import csv
+import glob
+import io
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+import cv2
+
+from .lidar_io import (
+    EVENT_TAG_BY_NAME,
+    LidarSessionWriter,
+    build_lidar_source,
+    compute_sector_stats,
+    load_sense_config,
+    render_radar_bgr,
+    resample_frame,
+    save_sense_config,
+)
+from .sense import LidarGapNavigator
+
+
+def _repo_root():
+    return os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+def _clip(v, lo, hi):
+    return max(lo, min(hi, float(v)))
+
+
+def _apply_deadzone(val, dz):
+    val = _clip(val, -1.0, 1.0)
+    dz = _clip(dz, 0.0, 0.9)
+    if abs(val) <= dz:
+        return 0.0
+    out = (abs(val) - dz) / (1.0 - dz)
+    return out if val > 0.0 else -out
+
+
+def shape_gamepad_steer(raw, dz=0.06, max_steer=0.85, expo=0.40):
+    s = _apply_deadzone(raw, dz)
+    curved = (1.0 - expo) * s + expo * s * s * s
+    return curved * float(max_steer)
+
+
+def shape_gamepad_throttle(raw, dz=0.06, t_min=0.12, t_max=0.30):
+    s = _apply_deadzone(raw, dz)
+    if s == 0.0:
+        return 0.0
+    mag = float(t_min) + abs(s) * max(0.0, float(t_max) - float(t_min))
+    return mag if s > 0.0 else -mag
+
+
+SENSE_SLIDER_SPECS = (
+    ('v_cruise', 'TOC DO hanh lang', 0.12, 0.48, 0.01),
+    ('v_turn', 'TOC DO cua / ne', 0.12, 0.36, 0.01),
+    ('v_reverse', 'TOC DO lui thoat', 0.14, 0.35, 0.01),
+    ('steer_gain', 'DO NHAY lai FTG', 0.50, 2.20, 0.05),
+    ('bubble_radius_m', 'PHONG vat can (m)', 0.08, 0.32, 0.01),
+    ('reverse_trigger_m', 'NGUONG lui (m)', 0.15, 0.45, 0.01),
+    ('reverse_duration_s', 'THOI GIAN lui (s)', 0.25, 1.50, 0.05),
+    ('angle_offset_deg', 'GOC LECH LiDAR (deg)', -180.0, 180.0, 1.0),
+)
+
+
+class _SenseRunCsvLogger(object):
+    """Ghi log CSV moi luot chay thi Bai 2 SENSE (Muc 8.6e)."""
+
+    HEADER = (
+        'ts', 'sim_t', 'seq', 'mode', 'min_front_m', 'min_left_m', 'min_right_m', 'min_back_m',
+        'valid_pct', 'target_deg', 'travel_dist_m', 'loop_done',
+        'odom_ok', 'odom_x', 'odom_y', 'odom_yaw', 'steer', 'throttle',
+    )
+
+    def __init__(self, log_dir='logs'):
+        if not os.path.isdir(log_dir):
+            os.makedirs(log_dir)
+        self.path = os.path.join(log_dir, 'sense_' + time.strftime('%Y%m%d_%H%M%S') + '.csv')
+        self._fh = io.open(self.path, 'w', encoding='utf-8', newline='')
+        self._wr = csv.writer(self._fh)
+        self._wr.writerow(self.HEADER)
+        self._n = 0
+
+    def log(self, row):
+        self._wr.writerow(row)
+        self._n += 1
+        if self._n % 15 == 0:
+            self._fh.flush()
+
+    def close(self):
+        if self._fh is not None:
+            try:
+                self._fh.flush()
+                self._fh.close()
+            except Exception:
+                pass
+            self._fh = None
+
+
+class SenseLidarUI(object):
+    """Panel Bai 2 - SENSE (Thuan LiDAR 2D): chay thi tu hanh + thu data + luu map SLAM."""
+
+    def __init__(self, lidar_source='udp', drive_mode='ros_cmd_vel',
+                 shared_driver=None, vehicle_id='jetracer_01',
+                 config_path=None, log_dir='logs', widgets_mod=None):
+        if widgets_mod is None:
+            import ipywidgets as widgets_mod
+        self._w = widgets_mod
+        self.root_dir = _repo_root()
+        self.cfg = load_sense_config(config_path)
+        self.lcfg = dict(self.cfg.get('lidar', {}))
+        self.ncfg = dict(self.cfg.get('sense_nav', {}))
+        self.ccfg = dict(self.cfg.get('collection', {}))
+        self.vcfg = dict(self.cfg.get('vehicle_geometry', {}))
+
+        self.lidar_source_kind = str(lidar_source or self.lcfg.get('source', 'udp'))
+        self.drive_mode = str(drive_mode)
+        self.shared_driver = shared_driver
+        self.vehicle_id = str(vehicle_id or self.cfg.get('sensor_profile', {}).get('vehicle_id', 'jetracer_01'))
+        self.log_dir = log_dir if os.path.isabs(log_dir) else os.path.join(self.root_dir, log_dir)
+
+        out_cfg = self.ccfg.get('out_dir', 'data/sense_lidar')
+        self.data_root = out_cfg if os.path.isabs(out_cfg) else os.path.join(self.root_dir, out_cfg)
+        maps_cfg = self.ccfg.get('maps_dir', 'data/sense_maps')
+        self.maps_dir = maps_cfg if os.path.isabs(maps_cfg) else os.path.join(self.root_dir, maps_cfg)
+
+        self.nav = LidarGapNavigator(params=self.ncfg)
+        self.nav.update_params({
+            'max_range_m': float(self.lcfg.get('max_range_m', 4.0)),
+            'avoid_dist_m': float(self.lcfg.get('avoid_dist_m', 0.72)),
+        })
+
+        self.source = None
+        self.writer = None
+        self._run_logger = None
+        self._bag_proc = None
+        self._bag_file = ''
+
+        # Trang thai van hanh: 'IDLE' | 'AUTO' (chay thi tu hanh) | 'MANUAL' (lai tay cam thu data)
+        self.control_state = 'IDLE'
+        self.recording = False
+        self.current_event = 'clean'
+        self._lock = threading.Lock()
+        self._running = False
+        self._thread = None
+        self._start_t = time.monotonic()
+        self._last_seq = None
+        self._last_scan_t = None
+        self._scan_dts = []
+        self._last_steer_raw = 0.0
+        self._last_thr_raw = 0.0
+        self._last_steer_cmd = 0.0
+        self._last_thr_cmd = 0.0
+        self._log_lines = []
+
+        self._build_widgets()
+
+    def _discover_onnx_policies(self):
+        opts = [('Disparity-FTG (Baseline - 0ms GPU)', '')]
+        pattern = os.path.join(self.root_dir, 'models', 'sense_lidar_*.onnx')
+        for p in sorted(glob.glob(pattern)):
+            opts.append(('ONNX: %s' % os.path.basename(p), p))
+        return opts
+
+    def _build_widgets(self):
+        w = self._w
+        self.img_radar = w.Image(format='jpeg', width=360, height=360)
+        self.status_html = w.HTML(
+            value=(
+                '<div style="padding:6px 10px;border-radius:6px;background:#e2e8f0;color:#0f172a;font-weight:600;">'
+                'BAI 2 - SENSE (Thuan LiDAR 2D) | Chua mo LiDAR | Source: <code>%s</code> | Drive: <code>%s</code>'
+                '</div>' % (self.lidar_source_kind, self.drive_mode)
+            )
+        )
+        self.log_box = w.HTML(value='<pre style="font-size:11px;max-height:110px;overflow:auto;">San sang (bat slam.launch + start_lidar_bridge.sh truoc khi bam 1. MO LIDAR)...</pre>')
+
+        # Hang nut chinh (giong nhip thao tac Tab 1 SEE!)
+        self.btn_open = w.Button(description='1. MO LIDAR', button_style='info')
+        self.btn_auto = w.Button(description='2. CHAY SENSE (TU HANH)', button_style='success', disabled=True)
+        self.btn_stop = w.Button(description='DUNG', button_style='warning', disabled=True)
+        self.btn_estop = w.Button(description='DUNG KHAN CAP', button_style='danger')
+        self.btn_close_lidar = w.Button(description='DONG LIDAR', button_style='', disabled=True)
+        self.btn_save = w.Button(description='LUU CONFIG SENSE', button_style='primary')
+
+        self.btn_open.on_click(self._on_open_lidar)
+        self.btn_auto.on_click(self._on_start_auto)
+        self.btn_stop.on_click(self._on_stop_drive)
+        self.btn_estop.on_click(self._on_estop)
+        self.btn_close_lidar.on_click(self._on_close_lidar)
+        self.btn_save.on_click(self._on_save_config)
+
+        # ---- SUB-TAB 2A: CHAY THI (5 PHUT TINH CHINH) ----
+        self.dd_source = w.Dropdown(
+            options=['udp', 'rospy', 'serial', 'synthetic'],
+            value=self.lidar_source_kind if self.lidar_source_kind in ('udp', 'rospy', 'serial', 'synthetic') else 'udp',
+            description='Nguon LiDAR:', layout=w.Layout(width='320px'),
+            style={'description_width': '110px'},
+        )
+        self.dd_drive = w.Dropdown(
+            options=[
+                ('ROS /cmd_vel (chay cung slam.launch)', 'ros_cmd_vel'),
+                ('Driver PCA9685 chung (khong /jetracer)', 'nvidia_shared'),
+                ('Dryrun (khong quay banh - test)', 'dryrun'),
+            ],
+            value=self.drive_mode if self.drive_mode in ('ros_cmd_vel', 'nvidia_shared', 'dryrun') else 'ros_cmd_vel',
+            description='Dieu khien:', layout=w.Layout(width='320px'),
+            style={'description_width': '110px'},
+        )
+        self.dd_policy = w.Dropdown(
+            options=self._discover_onnx_policies(),
+            value='',
+            description='Bo lai:', layout=w.Layout(width='320px'),
+            style={'description_width': '110px'},
+        )
+        self.dd_policy.observe(self._on_policy_change, names='value')
+        self.chk_run_bag = w.Checkbox(value=True, description='Tu ghi log CSV + rosbag khi chay thi (Muc 8.6e)')
+        self.chk_loop_stop = w.Checkbox(
+            value=bool(self.ncfg.get('stop_at_loop_end', False)),
+            description='Tu dung khi quay ve diem xuat phat (can /odom)',
+        )
+        self.chk_loop_stop.observe(self._on_loop_stop_change, names='value')
+
+        self.sliders = {}
+        slider_widgets = []
+        for key, label, mn, mx, step in SENSE_SLIDER_SPECS:
+            val = float(self.lcfg.get('angle_offset_deg', 0.0)) if key == 'angle_offset_deg' else float(self.nav.params[key])
+            sl = w.FloatSlider(
+                value=val, min=mn, max=mx, step=step, description=label,
+                style={'description_width': '165px'},
+                layout=w.Layout(width='365px'),
+                readout_format='.2f' if step < 0.5 else '.0f',
+            )
+            sl.observe(self._make_slider_cb(key), names='value')
+            self.sliders[key] = sl
+            slider_widgets.append(sl)
+
+        panel_race = w.VBox(
+            [self.dd_source, self.dd_drive, self.dd_policy, self.chk_run_bag, self.chk_loop_stop]
+            + slider_widgets
+        )
+
+        # ---- SUB-TAB 2B: THU DATA, CALIB & MAP SLAM (BUOC 1) ----
+        self.txt_vehicle = w.Text(value=self.vehicle_id, description='Ma xe:', layout=w.Layout(width='280px'))
+        self.dd_scenario = w.Dropdown(
+            options=['clean', 'recovery', 'obstacles_c1', 'obstacles_c2', 'obstacles_c3', 'dead_end', 'val_test', 'calib'],
+            value='clean', description='Kich ban:', layout=w.Layout(width='280px'),
+        )
+        self.dd_tag = w.ToggleButtons(
+            options=['clean', 'recovery', 'obstacle', 'dead_end', 'corner_90'],
+            value='clean', description='Tag live:',
+            style={'button_width': '68px'},
+        )
+        self.dd_tag.observe(self._on_tag_change, names='value')
+        self.chk_col_bag = w.Checkbox(value=True, description='Ghi song song rosbag (.bag)')
+        self.sl_pad_thr = w.FloatSlider(
+            value=float(self.ccfg.get('throttle_max', 0.30)), min=0.12, max=0.55, step=0.02,
+            description='Ga tay cam:', layout=w.Layout(width='320px'),
+        )
+        self.sl_pad_str = w.FloatSlider(
+            value=float(self.ccfg.get('steering_max', 0.85)), min=0.40, max=1.00, step=0.05,
+            description='Lai tay cam:', layout=w.Layout(width='320px'),
+        )
+        self.btn_manual = w.Button(description='BAT LAI TAY CAM', button_style='warning', disabled=True)
+        self.btn_rec = w.Button(description='BAT DAU GHI', button_style='success', disabled=True)
+        self.btn_stop_rec = w.Button(description='DUNG GHI', button_style='', disabled=True)
+        self.txt_map = w.Text(value='saban_sense_base', description='Ten map:', layout=w.Layout(width='230px'))
+        self.btn_map = w.Button(description='LUU MAP SLAM', button_style='primary')
+        self.gamepad = w.Controller(index=0)
+
+        self.btn_manual.on_click(self._on_toggle_manual)
+        self.btn_rec.on_click(self._on_start_rec)
+        self.btn_stop_rec.on_click(self._on_stop_rec)
+        self.btn_map.on_click(self._on_save_map)
+
+        panel_collect = w.VBox([
+            self.txt_vehicle,
+            self.dd_scenario,
+            self.dd_tag,
+            self.chk_col_bag,
+            self.sl_pad_thr,
+            self.sl_pad_str,
+            w.HBox([self.btn_manual, self.btn_rec, self.btn_stop_rec]),
+            w.HTML('<hr><b>Luu Map SLAM (tu /map cua slam.launch):</b>'),
+            w.HBox([self.txt_map, self.btn_map]),
+            w.HTML('<hr><b>Tay cam Gamepad (Can TRAI=Ga, Can PHAI=Lai):</b>'),
+            self.gamepad,
+        ])
+
+        self.sub_tabs = w.Tab(children=[panel_race, panel_collect])
+        self.sub_tabs.set_title(0, 'Chay thi (Tu hanh)')
+        self.sub_tabs.set_title(1, 'Thu Data & Map SLAM')
+
+        btn_row1 = w.HBox([self.btn_open, self.btn_auto, self.btn_stop, self.btn_estop])
+        btn_row2 = w.HBox([self.btn_close_lidar, self.btn_save])
+        left_col = w.VBox([self.status_html, self.img_radar, btn_row1, btn_row2, self.log_box])
+        right_col = w.VBox([self.sub_tabs])
+        self.root = w.HBox([left_col, right_col])
+
+    @property
+    def is_armed(self):
+        return self.control_state in ('AUTO', 'MANUAL')
+
+    def _log(self, msg):
+        self._log_lines.append('[%s] %s' % (time.strftime('%H:%M:%S'), msg))
+        if len(self._log_lines) > 8:
+            self._log_lines = self._log_lines[-8:]
+        self.log_box.value = '<pre style="font-size:11px;max-height:110px;overflow:auto;">%s</pre>' % (
+            '\n'.join(reversed(self._log_lines))
+        )
+
+    def _make_slider_cb(self, key):
+        def _cb(change):
+            val = float(change['new'])
+            if key == 'angle_offset_deg':
+                self.lcfg['angle_offset_deg'] = val
+            else:
+                self.nav.update_params({key: val})
+        return _cb
+
+    def _on_policy_change(self, change):
+        path = str(change['new'] or '')
+        if path:
+            ok = self.nav.load_onnx_policy(path)
+            self._log('Nap model ONNX %s: %s' % (os.path.basename(path), 'OK' if ok else 'LOI -> dung FTG'))
+        else:
+            self.nav.load_onnx_policy('')
+            self._log('Chon bo lai: Disparity-FTG (Baseline)')
+
+    def _on_loop_stop_change(self, change):
+        self.nav.update_params({'stop_at_loop_end': 1.0 if change['new'] else 0.0})
+
+    def _on_tag_change(self, change):
+        self.current_event = str(change['new'])
+        self._log('Tag su kien -> %s' % self.current_event)
+
+    def _send_drive(self, steer, throttle):
+        drv = self.dd_drive.value
+        if self.control_state == 'IDLE' or drv == 'dryrun':
+            steer, throttle = 0.0, 0.0
+        self._last_steer_cmd = float(steer)
+        self._last_thr_cmd = float(throttle)
+        if drv == 'ros_cmd_vel' and self.source is not None:
+            max_lin = float(self.ccfg.get('max_linear_vel_mps', 0.45))
+            max_ang = float(self.ccfg.get('max_angular_vel_radps', 2.2))
+            self.source.send_cmd_vel(throttle * max_lin, -steer * max_ang)
+        elif drv == 'nvidia_shared' and self.shared_driver is not None:
+            if abs(steer) < 1e-4 and abs(throttle) < 1e-4:
+                self.shared_driver.stop()
+            else:
+                self.shared_driver.set(float(steer), float(throttle))
+
+    def _read_gamepad(self):
+        axes = getattr(self.gamepad, 'axes', None)
+        if not axes or len(axes) < 3:
+            return 0.0, 0.0, False
+        raw_thr = -float(axes[1].value)
+        raw_str = float(axes[2].value)
+        self._last_steer_raw = raw_str
+        self._last_thr_raw = raw_thr
+        s = shape_gamepad_steer(
+            raw_str,
+            dz=float(self.ccfg.get('steering_deadzone', 0.06)),
+            max_steer=float(self.sl_pad_str.value),
+            expo=float(self.ccfg.get('steering_expo', 0.40)),
+        )
+        t = shape_gamepad_throttle(
+            raw_thr,
+            dz=float(self.ccfg.get('throttle_deadzone', 0.06)),
+            t_min=float(self.ccfg.get('throttle_min', 0.12)),
+            t_max=float(self.sl_pad_thr.value),
+        )
+        return s, t, True
+
+    def _start_bag(self, bag_path):
+        try:
+            return subprocess.Popen(
+                ['rosbag', 'record', '-O', bag_path, '/scan', '/odom', '/odom_ekf', '/tf', '/cmd_vel'],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            )
+        except OSError:
+            return None
+
+    def _stop_bag(self, proc):
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                proc.send_signal(signal.SIGINT)
+                proc.wait(timeout=4.0)
+        except Exception:
+            pass
+
+    def _on_open_lidar(self, _btn=None):
+        if self._running:
+            return
+        src_kind = self.dd_source.value
+        try:
+            self.source = build_lidar_source(src_kind, cfg=self.cfg)
+            self.source.start()
+            self._running = True
+            self._start_t = time.monotonic()
+            self._last_seq = None
+            self.btn_open.disabled = True
+            self.btn_auto.disabled = False
+            self.btn_stop.disabled = False
+            self.btn_close_lidar.disabled = False
+            self.btn_manual.disabled = False
+            self.btn_rec.disabled = False
+            self._thread = threading.Thread(target=self._loop)
+            self._thread.daemon = True
+            self._thread.start()
+            self._log('Da mo nguon LiDAR (%s)!' % src_kind)
+            self.status_html.value = (
+                '<div style="padding:6px 10px;border-radius:6px;background:#fef3c7;color:#92400e;font-weight:600;">'
+                'LIDAR DA MO (DANG DUNG) | Source=%s | Drive=%s — Bam [2. CHAY SENSE] de chay thi.'
+                '</div>' % (src_kind, self.dd_drive.value)
+            )
+        except Exception as exc:
+            self._log('LOI mo LiDAR: %s' % exc)
+            self.status_html.value = '<b style="color:red;">Loi mo LiDAR:</b> %s' % exc
+
+    def _on_close_lidar(self, _btn=None):
+        self.disarm_safe()
+        self._on_stop_rec()
+        self._running = False
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=1.5)
+        if self.source is not None:
+            try:
+                self.source.stop()
+            except Exception:
+                pass
+            self.source = None
+        self.btn_open.disabled = False
+        self.btn_auto.disabled = True
+        self.btn_stop.disabled = True
+        self.btn_close_lidar.disabled = True
+        self.btn_manual.disabled = True
+        self.btn_rec.disabled = True
+        self._log('Da dong nguon LiDAR an toan.')
+
+    def _on_start_auto(self, _btn=None):
+        if not self._running:
+            return
+        with self._lock:
+            self.nav.reset()
+            self.control_state = 'AUTO'
+            self._start_t = time.monotonic()
+            if self.chk_run_bag.value:
+                self._run_logger = _SenseRunCsvLogger(log_dir=self.log_dir)
+                if self.dd_source.value in ('udp', 'rospy') and not self.recording:
+                    bp = os.path.splitext(self._run_logger.path)[0] + '.bag'
+                    self._bag_file = bp
+                    self._bag_proc = self._start_bag(bp)
+        self.btn_auto.disabled = True
+        self.btn_stop.disabled = False
+        self.btn_manual.description = 'BAT LAI TAY CAM'
+        self._log('BAT DAU CHAY TU HANH SENSE (%s)!' % self.dd_drive.value)
+
+    def _on_toggle_manual(self, _btn=None):
+        if not self._running:
+            return
+        if self.control_state == 'MANUAL':
+            self.disarm_safe()
+            self._log('Tat lai tay cam (ga=0).')
+        else:
+            self.disarm_safe()
+            self.control_state = 'MANUAL'
+            self.btn_manual.description = 'TAT LAI TAY CAM'
+            self.btn_auto.disabled = False
+            self._log('DA BAT LAI TAY CAM (%s)!' % self.dd_drive.value)
+
+    def _on_stop_drive(self, _btn=None):
+        self.disarm_safe()
+        self._log('Da dung xe an toan (ga=0).')
+
+    def _on_estop(self, _btn=None):
+        self.disarm_safe()
+        self._log('!!! DUNG KHAN CAP SENSE (GA=0, LAI=0) !!!')
+        self.status_html.value = (
+            '<div style="padding:6px 10px;border-radius:6px;background:#fee2e2;color:#991b1b;font-weight:700;">'
+            'DA DUNG KHAN CAP BAI 2 - SENSE (GA = 0)!'
+            '</div>'
+        )
+
+    def disarm_safe(self):
+        """Cat ga ngay lap tuc (duoc goi khi bam DUNG, E-STOP hoac CHUYEN TAB!)."""
+        with self._lock:
+            self.control_state = 'IDLE'
+            rl = self._run_logger
+            self._run_logger = None
+            bp = self._bag_proc if not self.recording else None
+            if not self.recording:
+                self._bag_proc = None
+        try:
+            self._send_drive(0.0, 0.0)
+        except Exception:
+            pass
+        if rl is not None:
+            rl.close()
+        if bp is not None:
+            self._stop_bag(bp)
+        if self._running:
+            self.btn_auto.disabled = False
+            self.btn_manual.description = 'BAT LAI TAY CAM'
+
+    def _on_start_rec(self, _btn=None):
+        if self.recording or not self._running:
+            return
+        with self._lock:
+            self.writer = LidarSessionWriter(
+                out_root=self.data_root,
+                scenario=self.dd_scenario.value,
+                vehicle_id=self.txt_vehicle.value or 'jetracer_01',
+                lidar_cfg=self.lcfg,
+                metadata={
+                    'source_backend': self.dd_source.value,
+                    'drive_mode': self.dd_drive.value,
+                    'sensor_profile': self.cfg.get('sensor_profile', {}),
+                },
+            )
+            self._bag_proc = None
+            self._bag_file = ''
+            if self.chk_col_bag.value and self.dd_source.value in ('udp', 'rospy'):
+                self._bag_file = os.path.join(self.writer.session_dir, 'session.bag')
+                self._bag_proc = self._start_bag(self._bag_file)
+            self.recording = True
+        self.btn_rec.disabled = True
+        self.btn_stop_rec.disabled = False
+        self._log('DANG GHI DATA -> %s' % os.path.basename(self.writer.session_dir))
+
+    def _on_stop_rec(self, _btn=None):
+        if not self.recording:
+            return
+        with self._lock:
+            self.recording = False
+            wr = self.writer
+            self.writer = None
+            bp = self._bag_proc
+            bf = self._bag_file
+            self._bag_proc = None
+            self._bag_file = ''
+        self._stop_bag(bp)
+        if wr is not None:
+            extra = {'rosbag_file': os.path.basename(bf)} if (bf and os.path.isfile(bf)) else {}
+            sdir = wr.close(extra_metadata=extra)
+            self._log('DA LUU %d scans -> %s' % (wr.n_written, os.path.basename(sdir)))
+        if self._running:
+            self.btn_rec.disabled = False
+        self.btn_stop_rec.disabled = True
+
+    def _on_save_map(self, _btn=None):
+        name = (self.txt_map.value or 'saban_sense_base').strip()
+        if not os.path.isdir(self.maps_dir):
+            os.makedirs(self.maps_dir)
+        out_p = os.path.join(self.maps_dir, name)
+        try:
+            rc = subprocess.call(['rosrun', 'map_server', 'map_saver', '-f', out_p])
+            if rc == 0:
+                self._log('DA LUU MAP SLAM -> %s.pgm/.yaml' % name)
+            else:
+                self._log('LOI map_saver (rc=%d) — kiem tra slam.launch!' % rc)
+        except OSError as exc:
+            self._log('Khong goi duoc rosrun (%s)' % exc)
+
+    def _on_save_config(self, _btn=None):
+        payload = {
+            'lidar': {'angle_offset_deg': float(self.lcfg.get('angle_offset_deg', 0.0))},
+            'sense_nav': dict(self.nav.params),
+        }
+        p = save_sense_config(payload)
+        self._log('Da luu config SENSE -> %s' % os.path.basename(p))
+
+    def _loop(self):
+        last_vis = 0.0
+        while self._running:
+            fr, seq = self.source.read(wait_s=0.06, last_seq=self._last_seq)
+            if fr is None or seq == self._last_seq:
+                if self.control_state == 'MANUAL':
+                    s_m, t_m, _ok = self._read_gamepad()
+                    self._send_drive(s_m, t_m)
+                continue
+            self._last_seq = seq
+            now = time.monotonic()
+            dt = (now - self._last_scan_t) if self._last_scan_t is not None else 0.10
+            self._last_scan_t = now
+            if dt > 0.0:
+                self._scan_dts.append(dt)
+                if len(self._scan_dts) > 20:
+                    self._scan_dts.pop(0)
+
+            angle_off = float(self.lcfg.get('angle_offset_deg', 0.0))
+            inv_ang = bool(self.lcfg.get('invert_angle', False))
+            rmin = float(self.lcfg.get('min_range_m', 0.12))
+            rmax = float(self.lcfg.get('max_range_m', 4.0))
+
+            r180, v180 = resample_frame(fr, 180, rmin, rmax, angle_off, inv_ang)
+            r360, v360 = resample_frame(fr, 360, rmin, rmax, angle_off, inv_ang)
+            sim_t = now - self._start_t
+
+            target_deg = None
+            nav_mode = 'IDLE'
+            travel_m = self.nav.travel_dist_m
+            st = compute_sector_stats(r180, v180, max_range_m=rmax)
+
+            if self.control_state == 'AUTO':
+                out = self.nav.step(r180, v180, dt, sim_t, odom=fr.odom, odom_valid=fr.odom_valid)
+                nav_mode = out['mode']
+                target_deg = out['target_deg']
+                travel_m = out['travel_dist_m']
+                st = out['stats']
+                use_s, use_t = float(out['steer']), float(out['throttle'])
+                self._send_drive(use_s, use_t)
+                with self._lock:
+                    if self._run_logger is not None:
+                        od = fr.odom
+                        self._run_logger.log([
+                            round(time.time(), 3), round(sim_t, 3), int(fr.seq), nav_mode,
+                            round(st['min_front_m'], 3), round(st['min_left_m'], 3),
+                            round(st['min_right_m'], 3), round(st['min_back_m'], 3),
+                            round(st['valid_ratio'] * 100.0, 1), round(float(target_deg), 1),
+                            round(travel_m, 2), 1 if out['loop_completed'] else 0,
+                            1 if fr.odom_valid else 0, round(float(od[0]), 3), round(float(od[1]), 3),
+                            round(float(od[2]), 3), round(use_s, 3), round(use_t, 3),
+                        ])
+            elif self.control_state == 'MANUAL':
+                use_s, use_t, _pad_ok = self._read_gamepad()
+                nav_mode = 'MANUAL_PAD'
+                self._send_drive(use_s, use_t)
+            else:
+                max_lin = max(0.05, float(self.ccfg.get('max_linear_vel_mps', 0.45)))
+                max_ang = max(0.20, float(self.ccfg.get('max_angular_vel_radps', 2.2)))
+                use_t = _clip(float(fr.cmd_vel[0]) / max_lin, -1.0, 1.0)
+                use_s = _clip(-float(fr.cmd_vel[1]) / max_ang, -1.0, 1.0)
+
+            with self._lock:
+                if self.recording and self.writer is not None:
+                    self.writer.write(
+                        fr,
+                        steer_raw=self._last_steer_raw,
+                        throttle_raw=self._last_thr_raw,
+                        steer_cmd=use_s,
+                        throttle_cmd=use_t,
+                        event_tag=EVENT_TAG_BY_NAME.get(self.current_event, 0),
+                    )
+
+            if now - last_vis >= 0.18:
+                last_vis = now
+                hz = (len(self._scan_dts) / sum(self._scan_dts)) if self._scan_dts and sum(self._scan_dts) > 0 else 0.0
+                rec_n = self.writer.n_written if (self.recording and self.writer is not None) else 0
+                radar = render_radar_bgr(
+                    r360, v360, size=360, max_range_m=2.4,
+                    vehicle_len_m=float(self.vcfg.get('length_m', 0.25)),
+                    vehicle_wid_m=float(self.vcfg.get('width_m', 0.16)),
+                    stop_dist_m=float(self.nav.params['reverse_trigger_m']),
+                    avoid_dist_m=float(self.nav.params['avoid_dist_m']),
+                    steer_cmd=use_s, throttle_cmd=use_t, target_angle_deg=target_deg,
+                    status_lines=[
+                        'F=%.2fm L=%.2fm R=%.2fm B=%.2fm | %.1fHz' % (
+                            st['min_front_m'], st['min_left_m'], st['min_right_m'], st['min_back_m'], hz),
+                        '%s | S=%.1fm | REC=%s(%d) | lai=%+.2f ga=%+.2f' % (
+                            nav_mode, travel_m, 'ON' if self.recording else 'OFF', rec_n, use_s, use_t),
+                    ],
+                )
+                ok_jpg, buf = cv2.imencode('.jpg', radar, [int(cv2.IMWRITE_JPEG_QUALITY), 76])
+                if ok_jpg:
+                    self.img_radar.value = buf.tobytes()
+
+                bg = '#dcfce7' if self.control_state == 'AUTO' else (
+                    '#dbeafe' if self.recording else ('#fef3c7' if self.control_state == 'MANUAL' else '#e2e8f0')
+                )
+                self.status_html.value = (
+                    '<div style="padding:6px 10px;border-radius:6px;background:%s;color:#0f172a;font-size:12px;">'
+                    '<b>SENSE [%s]</b> | %.1f Hz | F=%.2fm L=%.2fm R=%.2fm | Odom=%s (S=%.1fm) | lai=%+.2f ga=%+.2f'
+                    '</div>' % (
+                        bg, nav_mode, hz, st['min_front_m'], st['min_left_m'], st['min_right_m'],
+                        'OK' if fr.odom_valid else 'NO', travel_m, use_s, use_t,
+                    )
+                )
+
+    def close(self):
+        self._on_close_lidar()
