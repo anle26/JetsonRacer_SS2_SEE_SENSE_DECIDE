@@ -205,20 +205,25 @@ class SenseLidarUI(object):
 
         # ---- SUB-TAB 2A: CHAY THI (5 PHUT TINH CHINH) ----
         self.dd_source = w.Dropdown(
-            options=['udp', 'rospy', 'serial', 'synthetic'],
-            value=self.lidar_source_kind if self.lidar_source_kind in ('udp', 'rospy', 'serial', 'synthetic') else 'udp',
-            description='Nguon LiDAR:', layout=w.Layout(width='320px'),
-            style={'description_width': '110px'},
+            options=[
+                ('RPLIDAR USB truc tiep (auto, KHONG can ROS)', 'serial'),
+                ('ROS UDP Bridge (khi chay slam.launch)', 'udp'),
+                ('ROS rospy truc tiep', 'rospy'),
+                ('Gia lap Synthetic (test khong can xe)', 'synthetic'),
+            ],
+            value=self.lidar_source_kind if self.lidar_source_kind in ('udp', 'rospy', 'serial', 'synthetic') else 'serial',
+            description='Nguon LiDAR:', layout=w.Layout(width='340px'),
+            style={'description_width': '105px'},
         )
         self.dd_drive = w.Dropdown(
             options=[
-                ('ROS /cmd_vel (chay cung slam.launch)', 'ros_cmd_vel'),
-                ('Driver PCA9685 chung (khong /jetracer)', 'nvidia_shared'),
+                ('Driver PCA9685 chung (KHONG can ROS)', 'nvidia_shared'),
+                ('ROS /cmd_vel (khi chay slam.launch)', 'ros_cmd_vel'),
                 ('Dryrun (khong quay banh - test)', 'dryrun'),
             ],
-            value=self.drive_mode if self.drive_mode in ('ros_cmd_vel', 'nvidia_shared', 'dryrun') else 'ros_cmd_vel',
-            description='Dieu khien:', layout=w.Layout(width='320px'),
-            style={'description_width': '110px'},
+            value=self.drive_mode if self.drive_mode in ('ros_cmd_vel', 'nvidia_shared', 'dryrun') else 'nvidia_shared',
+            description='Dieu khien:', layout=w.Layout(width='340px'),
+            style={'description_width': '105px'},
         )
         self.dd_policy = w.Dropdown(
             options=self._discover_onnx_policies(),

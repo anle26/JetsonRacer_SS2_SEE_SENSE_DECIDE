@@ -25,12 +25,15 @@ sys.path.insert(0, os.path.join(ROOT, 'src'))
 sys.path.insert(0, os.path.join(ROOT, 'tools'))
 
 from smart_city.lidar_io import (  # noqa: E402
+    SerialRplidarSource,
     UdpLidarSource,
+    _rplidar_pwm_cmd,
     canonical_angles_deg,
     load_lidar_session,
     load_sense_config,
     pack_cmd_vel_udp,
     pack_lidar_udp_packet,
+    parse_rplidar_packet5,
     resample_scan_minpool,
     unpack_cmd_vel_udp,
     unpack_lidar_udp_packet,
@@ -259,12 +262,72 @@ def test_unified_two_tab_ui():
     print('[OK] test_unified_two_tab_ui (Tab 1 SEE <-> Tab 2 SENSE interlock + Global E-STOP)')
 
 
+def test_pure_pyserial_rplidar_parser():
+    # 1. Kiem tra checksum lenh motor PWM RPLIDAR A2/A3
+    assert _rplidar_pwm_cmd(660) == b'\xa5\xf0\x02\x94\x02\xc1'
+    assert _rplidar_pwm_cmd(0) == b'\xa5\xf0\x02\x00\x00\x57'
+
+    # 2. Tao stream 2 vong quet chuan SLAMTEC 5-byte (co 1 byte rac o dau de test tu dong bo)
+    def _mk_pkt(new_scan, quality, deg_cw, dist_m):
+        b0 = ((quality & 0x3F) << 2) | (0x01 if new_scan else 0x02)
+        aq6 = int(round(deg_cw * 64.0)) & 0x7FFF
+        b1 = ((aq6 & 0x7F) << 1) | 0x01
+        b2 = (aq6 >> 7) & 0xFF
+        dq2 = int(round(dist_m * 4000.0)) & 0xFFFF
+        b3 = dq2 & 0xFF
+        b4 = (dq2 >> 8) & 0xFF
+        return bytes(bytearray([b0, b1, b2, b3, b4]))
+
+    stream = bytearray(b'\xa5\x5a\x05\x00\x00\x40\x81')  # Standard SCAN descriptor
+    stream.append(0xFF)  # 1 byte rac de test auto-resync
+    for rev in range(2):
+        for k in range(60):
+            deg = k * 6.0
+            d = 0.55 if abs(deg - 0.0) < 3.0 else 1.80
+            stream.extend(_mk_pkt(k == 0, 15, deg, d))
+    stream.extend(_mk_pkt(True, 15, 0.0, 0.55))  # Kich emit vong 2
+
+    class _MockSerial(object):
+        def __init__(self, data):
+            self._buf = bytearray(data)
+            self.dtr = True
+
+        def write(self, _b):
+            return len(_b)
+
+        def reset_input_buffer(self):
+            pass
+
+        def read(self, n):
+            if not self._buf:
+                time.sleep(0.01)
+                return b''
+            out = bytes(self._buf[:n])
+            del self._buf[:n]
+            return out
+
+        def close(self):
+            pass
+
+    src = SerialRplidarSource(port='mock', baudrate=115200, serial_factory=lambda: _MockSerial(stream))
+    src.start()
+    try:
+        fr, cnt = src.read(wait_s=1.5)
+        assert fr is not None and cnt >= 1
+        r180, v180 = resample_scan_minpool(fr.ranges, fr.angle_min, fr.angle_increment, n_beams=180)
+        assert v180[90] == 1 and abs(float(r180[90]) - 0.55) < 0.02
+    finally:
+        src.stop()
+    print('[OK] test_pure_pyserial_rplidar_parser (zero-install RPLIDAR A1/A2/A3/C1)')
+
+
 def main():
     test_minpool_and_udp()
+    test_pure_pyserial_rplidar_parser()
     test_lidar_gap_navigator()
     test_cli_calib_collect_inspect()
     test_unified_two_tab_ui()
-    print('\n=== TAT CA 4/4 TEST BAI 2 SENSE & GIAO DIEN 2 TAB PASS 100%! ===')
+    print('\n=== TAT CA 5/5 TEST BAI 2 SENSE & GIAO DIEN 2 TAB PASS 100%! ===')
     return 0
 
 

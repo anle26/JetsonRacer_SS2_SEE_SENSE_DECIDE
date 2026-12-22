@@ -374,7 +374,7 @@ class SmartCityHubUI(object):
 
 def launch_smart_city_ui(driver_kind='nvidia', source_kind='csi', video_path=None,
                          overrides=('configs/smart_city_see.yaml',), record=False,
-                         lidar_source='udp', sense_drive_mode='ros_cmd_vel',
+                         lidar_source='serial', sense_drive_mode='nvidia_shared',
                          vehicle_id='jetracer_01', default_tab=0, tabs=True):
     """Mo giao dien thi dau. Mac dinh `tabs=True` mo du 2 Tab (Bai 1 SEE + Bai 2 SENSE)."""
     if not tabs:
