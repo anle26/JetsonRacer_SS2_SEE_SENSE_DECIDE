@@ -38,7 +38,11 @@ from smart_city.lidar_io import (  # noqa: E402
     unpack_cmd_vel_udp,
     unpack_lidar_udp_packet,
 )
-from smart_city.sense import LidarGapNavigator  # noqa: E402
+from smart_city.sense import (  # noqa: E402
+    LidarGapNavigator,
+    LidarScanMatcher2D,
+    reconstruct_sparse_scan,
+)
 from smart_city.sense_web_drive import (  # noqa: E402
     KeyboardRampController,
     SenseKeyboardWebServer,
@@ -396,14 +400,68 @@ def test_keyboard_wasd_ramp_and_web_server():
     print('[OK] test_keyboard_wasd_ramp_and_web_server (WASD ramp + watchdog + HTTP + record)')
 
 
+def test_sparse_recon_and_manhattan_odom():
+    # 1. Test sua lo thua Poisson (1-2 bin) + mat tia goc liec tuong phai + chan sector mat goi ben trai
+    r = np.full(180, 1.35, dtype=np.float32)
+    v = np.ones(180, dtype=np.uint8)
+    ang = canonical_angles_deg(180)
+    # Tuong ben trai (+45..+90) cach 0.36m, tuong phai (-90..-40) cach 0.36m
+    for i, a in enumerate(ang):
+        if 35.0 <= a <= 115.0:
+            r[i] = min(1.35, 0.36 / max(0.2, math.sin(math.radians(a))))
+        elif -115.0 <= a <= -35.0:
+            r[i] = min(1.35, 0.36 / max(0.2, abs(math.sin(math.radians(a)))))
+    # Tao lo thua 1 bin trong tuong trai & mat tia goc liec (-38..-16 deg) & mat sector lon (+60..+110 deg)
+    v[(ang == 50.0) | (ang == -50.0)] = 0
+    v[(ang >= -38.0) & (ang <= -16.0)] = 0
+    v[(ang >= 60.0) & (ang <= 110.0)] = 0
+
+    recon_r, recon_m = reconstruct_sparse_scan(r, v, max_range_m=4.0)
+    # Khong co bat ky bin nao bi phong thanh khe gia 4.0m tai tuong ben hoac goc liec!
+    assert float(recon_r[ang == 50.0][0]) < 0.65, 'Lo 1-bin chua duoc noi suy'
+    assert float(np.max(recon_r[(ang >= -38.0) & (ang <= -16.0)])) < 1.50, 'Goc liec bi tao khe gia 4.0m'
+    assert float(np.max(recon_r[(ang >= 60.0) & (ang <= 110.0)])) < 0.85, 'Sector mat goi tao khe gia 4.0m'
+
+    # 2. Test FTG v2 khong bi keo vao tuong ben khi mat tia goc liec + mat sector
+    nav = LidarGapNavigator()
+    out = nav.step(r, v, dt=0.128, sim_t=0.128, odom=None, odom_valid=False)
+    assert abs(out['target_deg']) < 20.0, 'FTG v2 bi lech vao tuong gia: target=%s' % out['target_deg']
+    assert out['odom_source'] == 'scan_match'
+
+    # 3. Test Manhattan 4-fold wall-angle lock tren hanh lang vuong goc
+    sm = LidarScanMatcher2D()
+    sm.update(recon_r, recon_m, 0.0, 0.25, 0.128)
+    sm.update(recon_r, recon_m, 0.0, 0.25, 0.128)
+    assert sm.travel_dist_m > 0.01 and abs(sm.yaw) < 0.08
+
+    # 4. Test chieu Tuong Ao khoa nhanh cut len mang tia 180
+    nav_vw = LidarGapNavigator()
+    nav_vw.est_pose = (0.0, 0.0, 0.0)
+    nav_vw.virtual_walls = [(0.50, -0.40, 0.50, 0.40)]
+    open_r = np.full(180, 3.0, dtype=np.float32)
+    proj = nav_vw._project_virtual_walls(open_r)
+    assert float(proj[90]) < 0.55 and float(proj[135]) > 2.5, 'Tuong Ao khong chan dung tia phia truoc!'
+
+    # 5. Test nap & suy luan ONNX da train Buoc 3 (sense_lidar_cnn1d_tiny.onnx) bang cv2.dnn
+    onnx_p = os.path.join(ROOT, 'models', 'sense_lidar_cnn1d_tiny.onnx')
+    if os.path.isfile(onnx_p):
+        nav_nn = LidarGapNavigator()
+        assert nav_nn.load_onnx_policy(onnx_p) is True
+        o_nn = nav_nn.step(r, v, dt=0.128, sim_t=0.128, odom=None, odom_valid=False)
+        assert o_nn['mode'] == 'ONNX_POLICY', 'Sai che do ONNX: %s' % o_nn['mode']
+        assert -1.0 <= o_nn['steer'] <= 1.0 and o_nn['throttle'] > 0.0
+    print('[OK] test_sparse_recon_and_manhattan_odom (Poisson + Grazing + ScanMatch + VirtualWall + ONNX)')
+
+
 def main():
     test_minpool_and_udp()
     test_pure_pyserial_rplidar_parser()
     test_lidar_gap_navigator()
+    test_sparse_recon_and_manhattan_odom()
     test_cli_calib_collect_inspect()
     test_unified_two_tab_ui()
     test_keyboard_wasd_ramp_and_web_server()
-    print('\n=== TAT CA 6/6 TEST BAI 2 SENSE & GIAO DIEN 2 TAB + WASD PASS 100%! ===')
+    print('\n=== TAT CA 7/7 TEST BAI 2 SENSE & GIAO DIEN 2 TAB + WASD PASS 100%! ===')
     return 0
 
 
