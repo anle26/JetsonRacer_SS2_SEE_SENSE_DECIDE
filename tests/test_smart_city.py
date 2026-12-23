@@ -432,6 +432,15 @@ def test_fsm_see_sense_decide():
     assert o['mode'] == 'APPROACH_RED'
     o = ctrl.step(road_str, [], 0.10, 26.1, ran_yolo=True)
     assert o['mode'] == 'WAIT_RED' and o['throttle'] == 0.0, 'Dark gap right near stop line must stop safely: %s' % o
+    # 19f. Loc bao nham den giao thong duoi mat duong (cy=125 > 108) -> PHAI BO QUA;
+    #      nhung van bat duoc den do goc xien o nua tren (cx=92 >= 80, cy=32 <= 108)!
+    ctrl.reset()
+    fake_road_red = [{'class_id': 7, 'class_name': 'tl_red', 'conf': 0.80, 'h': 14.0, 'cx': 170.0, 'cy': 125.0}]
+    o = ctrl.step(road_str, fake_road_red, 0.10, 27.0, ran_yolo=True)
+    assert o['mode'] == 'LANE_FOLLOW', 'Road-surface false TL (cy>108) must be ignored: %s' % o
+    angled_red = [{'class_id': 7, 'class_name': 'tl_red', 'conf': 0.85, 'h': 16.0, 'cx': 92.0, 'cy': 32.0}]
+    o = ctrl.step(road_str, angled_red, 0.10, 27.1, ran_yolo=True)
+    assert o['mode'] == 'APPROACH_RED', 'Angled overhead TL (cx=92, cy=32) must be detected: %s' % o
     print('[OK] test_fsm_see_sense_decide')
 
 

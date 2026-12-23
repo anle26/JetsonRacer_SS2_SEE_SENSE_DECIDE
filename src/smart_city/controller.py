@@ -548,18 +548,27 @@ class SmartCityController(object):
     def _filter_right_side_dets(self, yolo_dets):
         """Chi giu cac bien bao dieu huong nam o BEN PHAI (lan duong cua xe), bo bien ben trai/xa.
 
-        Den giao thong (tl_red/tl_yellow/tl_green) & bien STOP van cho phep vung rong hon (>= 0.35 W).
-        Neu detection thieu truong `cx` (vd unit test gia lap), mac dinh coi la nam ben phai.
+        - Den giao thong (tl_red/tl_yellow/tl_green): treo tren cong phia tren -> cho phep ngang rong hon
+          (`cx >= 0.25 W` de bat kip khi cua xien vao cong) NHUNG khoa o NUA TREN (`cy <= 0.45 H = 108px`)
+          de loai 100% bao nham duoi mat duong (vd cham vang/xanh tren mat sa ban)!
+        - Bien STOP: cho phep vung ngang rong hon (`>= 0.35 W`).
+        Neu detection thieu truong `cx`/`cy` (vd unit test gia lap), mac dinh coi la hop le.
         """
         if not yolo_dets:
             return []
         min_x = float(self.params.get('sign_min_x_frac', 0.50)) * float(PROC_W)
         wide_min_x = min(min_x, 0.35 * float(PROC_W))
+        tl_min_x = min(wide_min_x, 0.25 * float(PROC_W))
+        tl_max_y = 0.45 * float(PROC_H)
         kept = []
         for d in yolo_dets:
             cx = float(d.get('cx', PROC_W * 0.75))
+            cy = float(d.get('cy', 20.0))
             cname = d.get('class_name', '')
-            if cname in ('tl_red', 'tl_yellow', 'tl_green', 'sign_stop'):
+            if cname in ('tl_red', 'tl_yellow', 'tl_green'):
+                if cx >= tl_min_x and cy <= tl_max_y:
+                    kept.append(d)
+            elif cname == 'sign_stop':
                 if cx >= wide_min_x:
                     kept.append(d)
             else:
