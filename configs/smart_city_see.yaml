@@ -22,8 +22,8 @@ smart_city:
   detect_hz: 6.0
   yolo_stride: 3
   yolo_conf: 0.36
-  conf_red: 0.45
-  conf_green: 0.45
+  conf_red: 0.50
+  conf_green: 0.55
   conf_no_entry: 0.58
   yolo_iou: 0.45
   # Xac minh huong mui ten trang ben trong bien xanh (chong nham LEFT/STRAIGHT -> RIGHT khi doi phong nen!)
