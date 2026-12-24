@@ -110,17 +110,42 @@ class JunctionMap(object):
         if depth >= 0.55 and branch['state'] == 'exploring':
             branch['state'] = 'visited'
 
-    def return_from_blocked(self, node_id, yaw, path):
+    def return_from_blocked(self, node_id, yaw, path, blocked_child_id=None):
         """Danh dau nhanh cut tren vet di va khoi phuc ngu canh tai checkpoint."""
         node = self.nodes.get(node_id)
         if node is None:
             return None
         incoming = (self._slot(yaw, node['yaw']) + 2) % 4
+        prev_current_id = self.current_id
         slot = self._outgoing if self.current_id == node_id else None
+        if slot is None:
+            child_target = blocked_child_id if blocked_child_id is not None else (
+                prev_current_id if prev_current_id != node_id else None
+            )
+            if child_target is not None:
+                for cand_s, br in node['branches'].items():
+                    if cand_s != incoming and br.get('to_id') == child_target:
+                        slot = cand_s
+                        break
         if slot is None:
             for pose in path:
                 slot = self._departure_slot(node, pose, incoming)
                 if slot is not None:
+                    break
+        if slot is None:
+            # Du phong cho cua rong tren lan ngoai (0.725m), noi do lech ngang > 0.20m
+            for pose in path:
+                dx, dy = pose[0] - node['x'], pose[1] - node['y']
+                dist = math.hypot(dx, dy)
+                if not 0.42 <= dist <= 1.80:
+                    continue
+                cand_s = self._slot(pose[2], node['yaw'])
+                if cand_s == incoming:
+                    continue
+                heading = self.branch_yaw(node, cand_s)
+                along = dx * math.cos(heading) + dy * math.sin(heading)
+                if along >= 0.30 and math.cos(pose[2] - heading) >= 0.78:
+                    slot = cand_s
                     break
         self.current_id = node_id
         self._incoming = incoming
@@ -135,6 +160,27 @@ class JunctionMap(object):
                 if reverse['to_id'] == node_id:
                     reverse['state'] = 'blocked'
         return slot
+
+    def mark_direction_blocked(self, xy, branch_yaw, max_dist=0.75):
+        """Danh dau mot nhanh bi chan (tu lookahead / tuong ao) tren giao lo gan nhat."""
+        best = None
+        best_d = float(max_dist)
+        for node in self.nodes.values():
+            d = math.hypot(node['x'] - xy[0], node['y'] - xy[1])
+            if d <= best_d:
+                best = node
+                best_d = d
+        if best is None:
+            return None
+        slot = self._slot(branch_yaw, best['yaw'])
+        branch = self._branch(best, slot)
+        branch['state'] = 'blocked'
+        neighbor = self.nodes.get(branch['to_id'])
+        if neighbor is not None:
+            for reverse in neighbor['branches'].values():
+                if reverse['to_id'] == best['id']:
+                    reverse['state'] = 'blocked'
+        return best['id'], slot
 
     def choose_turn(self, node_id, yaw, preferred, open_turns=None):
         """Uu tien nhanh chua di, bo nhanh bi chan va huong quay dau."""

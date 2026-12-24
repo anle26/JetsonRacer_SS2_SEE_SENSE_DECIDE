@@ -28,8 +28,9 @@
   "sense_nav": {
     "policy": "ftg",
     "onnx_model": "",
-    "v_cruise": 0.25,
+    "v_cruise": 0.32,
     "v_turn": 0.18,
+    "v_scan": 0.14,
     "v_reverse": 0.22,
     "steer_limit": 0.92,
     "steer_gain": 1.20,
@@ -47,6 +48,13 @@
     "use_scan_recon": 1.0,
     "use_scan_odom": 1.0,
     "use_anchor_memory": 1.0,
+    "use_deadend_lookahead": 1.0,
+    "deadend_lookahead_m": 2.55,
+    "deadend_confirm_frames": 2.0,
+    "use_adaptive_speed": 1.0,
+    "use_temporal_map": 1.0,
+    "use_corridor_centering": 1.0,
+    "use_dwa_critic": 1.0,
     "stop_at_loop_end": false
   },
   "vehicle_geometry": {

@@ -67,8 +67,9 @@ def shape_gamepad_throttle(raw, dz=0.06, t_min=0.12, t_max=0.30):
 
 
 SENSE_SLIDER_SPECS = (
-    ('v_cruise', 'TOC DO hanh lang', 0.12, 0.48, 0.01),
+    ('v_cruise', 'TOC DO thang nhanh', 0.14, 0.48, 0.01),
     ('v_turn', 'TOC DO cua / ne', 0.12, 0.36, 0.01),
+    ('v_scan', 'TOC DO quet cham', 0.10, 0.24, 0.01),
     ('v_reverse', 'TOC DO lui thoat', 0.14, 0.35, 0.01),
     ('steer_gain', 'DO NHAY lai FTG', 0.50, 2.20, 0.05),
     ('bubble_radius_m', 'PHONG vat can (m)', 0.08, 0.32, 0.01),
