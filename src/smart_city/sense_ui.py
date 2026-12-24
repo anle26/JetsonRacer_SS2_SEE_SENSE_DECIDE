@@ -31,7 +31,7 @@ from .lidar_io import (
     resample_frame,
     save_sense_config,
 )
-from .sense import LidarGapNavigator
+from .sense import LidarGapNavigator, reconstruct_sparse_scan
 from .sense_web_drive import KeyboardRampController, SenseKeyboardWebServer
 
 
@@ -248,6 +248,16 @@ class SenseLidarUI(object):
             description='Nguon LiDAR:', layout=w.Layout(width='340px'),
             style={'description_width': '105px'},
         )
+        init_scan_mode = str(self.lcfg.get('scan_mode', 'express')).lower()
+        self.dd_scan_mode = w.Dropdown(
+            options=[
+                ('Express 4kHz (0x82 - Khuyen dung, 2x tia)', 'express'),
+                ('Standard 2kHz (0x20 - Che do cu)', 'standard'),
+            ],
+            value=init_scan_mode if init_scan_mode in ('express', 'standard') else 'express',
+            description='Che do quet:', layout=w.Layout(width='340px'),
+            style={'description_width': '105px'},
+        )
         self.dd_drive = w.Dropdown(
             options=[
                 ('Driver PCA9685 chung (KHONG can ROS)', 'nvidia_shared'),
@@ -287,7 +297,7 @@ class SenseLidarUI(object):
             slider_widgets.append(sl)
 
         panel_race = w.VBox(
-            [self.dd_source, self.dd_drive, self.dd_policy, self.chk_run_bag, self.chk_loop_stop]
+            [self.dd_source, self.dd_scan_mode, self.dd_drive, self.dd_policy, self.chk_run_bag, self.chk_loop_stop]
             + slider_widgets
         )
 
@@ -553,8 +563,10 @@ class SenseLidarUI(object):
         if self._running:
             return
         src_kind = self.dd_source.value
+        scan_mode = str(self.dd_scan_mode.value or 'express')
+        self.lcfg['scan_mode'] = scan_mode
         try:
-            self.source = build_lidar_source(src_kind, cfg=self.cfg)
+            self.source = build_lidar_source(src_kind, cfg=self.cfg, scan_mode=scan_mode)
             self.source.start()
             self._running = True
             self._start_t = time.monotonic()
@@ -578,7 +590,9 @@ class SenseLidarUI(object):
             self._thread.daemon = True
             self._thread.start()
             dev_info = getattr(self.source, 'device_info', None)
-            extra_s = (' [%s @ %d]' % (dev_info['port'], dev_info['baudrate'])) if dev_info else ''
+            act_mode = getattr(self.source, 'active_scan_mode', '')
+            mode_tag = (' %s' % act_mode.upper()) if act_mode else ''
+            extra_s = (' [%s @ %d%s]' % (dev_info['port'], dev_info['baudrate'], mode_tag)) if dev_info else ''
             self._log('Da ket noi luong LiDAR (%s%s)!' % (src_kind, extra_s))
             self.status_html.value = (
                 '<div style="padding:6px 10px;border-radius:6px;background:#fef3c7;color:#92400e;font-weight:600;">'
@@ -750,7 +764,10 @@ class SenseLidarUI(object):
 
     def _on_save_config(self, _btn=None):
         payload = {
-            'lidar': {'angle_offset_deg': float(self.lcfg.get('angle_offset_deg', 0.0))},
+            'lidar': {
+                'angle_offset_deg': float(self.lcfg.get('angle_offset_deg', 0.0)),
+                'scan_mode': str(self.dd_scan_mode.value or 'express'),
+            },
             'sense_nav': dict(self.nav.params),
         }
         p = save_sense_config(payload)
@@ -877,9 +894,14 @@ class SenseLidarUI(object):
             if now - last_vis >= self.RADAR_INTERVAL_S:
                 last_vis = now
                 # Chi giu frame hien thi moi nhat de ve radar khong chan vong dieu khien.
+                if out is not None and self.nav.last_recon_r is not None and self.nav.last_recon_mask is not None:
+                    recon_snap = (self.nav.last_recon_r.copy(), self.nav.last_recon_mask.copy())
+                else:
+                    recon_snap = None
                 self._radar_pending = (
                     fr, (rmin, rmax, angle_off, inv_ang), st, nav_mode, target_deg,
                     travel_m, use_s, use_t, tuple(self._scan_dts), self._start_t,
+                    r180.copy(), v180.copy(), recon_snap,
                 )
                 self._radar_ready.set()
 
@@ -892,12 +914,24 @@ class SenseLidarUI(object):
                 self._render_radar(stop, *pending)
 
     def _render_radar(self, stop, fr, scan_params, st, nav_mode, target_deg,
-                      travel_m, use_s, use_t, scan_dts, auto_start):
+                      travel_m, use_s, use_t, scan_dts, auto_start,
+                      r180=None, v180=None, recon_snap=None):
         r360, v360 = resample_frame(fr, 360, *scan_params)
         pts = int(v360.sum())
         hz = len(scan_dts) / sum(scan_dts) if scan_dts else 0.0
         writer = self.writer
         rec_n = writer.n_written if writer is not None else 0
+        if recon_snap is not None:
+            recon_r, recon_m = recon_snap
+        elif r180 is not None and v180 is not None:
+            recon_r, recon_m = reconstruct_sparse_scan(r180, v180, max_range_m=float(scan_params[1]))
+        else:
+            recon_r, recon_m = None, None
+        act_mode = getattr(self.source, 'active_scan_mode', '') if self.source is not None else ''
+        mode_tag = 'EXP' if act_mode == 'express' else ('STD' if act_mode == 'standard' else '')
+        pts_lbl = ('%s %dpts' % (mode_tag, pts)) if mode_tag else ('%d pts' % pts)
+        n_pin = int((recon_m == 3).sum()) if recon_m is not None else 0
+        pin_s = (' | pin=%d' % n_pin) if n_pin > 0 else ''
         radar = render_radar_bgr(
             r360, v360, size=360, max_range_m=3.2,
             vehicle_len_m=float(self.vcfg.get('length_m', 0.25)),
@@ -905,9 +939,10 @@ class SenseLidarUI(object):
             stop_dist_m=float(self.nav.params['reverse_trigger_m']),
             avoid_dist_m=float(self.nav.params['avoid_dist_m']),
             steer_cmd=use_s, throttle_cmd=use_t, target_angle_deg=target_deg,
+            recon_canon=recon_r, recon_mask=recon_m,
             status_lines=[
-                'F=%.2fm L=%.2fm R=%.2fm B=%.2fm | %.1fHz (%d pts)' % (
-                    st['min_front_m'], st['min_left_m'], st['min_right_m'], st['min_back_m'], hz, pts),
+                'F=%.2fm L=%.2fm R=%.2fm B=%.2fm | %.1fHz (%s)%s' % (
+                    st['min_front_m'], st['min_left_m'], st['min_right_m'], st['min_back_m'], hz, pts_lbl, pin_s),
                 '%s | S=%.1fm | REC=%s(%d) | lai=%+.2f ga=%+.2f' % (
                     nav_mode, travel_m, 'ON' if self.recording else 'OFF', rec_n, use_s, use_t),
             ],
@@ -927,10 +962,10 @@ class SenseLidarUI(object):
         )
         self.status_html.value = (
             '<div style="padding:6px 10px;border-radius:6px;background:%s;color:#0f172a;font-size:12px;">'
-            '<b>SENSE [%s]</b> | %.1f Hz | gap max %.0f ms | bo qua %d scan | F=%.2fm L=%.2fm R=%.2fm | '
+            '<b>SENSE [%s]</b> | %.1f Hz (%s%s) | gap max %.0f ms | bo qua %d scan | F=%.2fm L=%.2fm R=%.2fm | '
             'Odom=%s (S=%.1fm) | lai=%+.2f ga=%+.2f'
             '</div>' % (
-                bg, nav_mode, hz, 1000.0 * max(scan_dts, default=0.0), self._scans_skipped,
+                bg, nav_mode, hz, pts_lbl, pin_s, 1000.0 * max(scan_dts, default=0.0), self._scans_skipped,
                 st['min_front_m'], st['min_left_m'], st['min_right_m'],
                 'OK' if fr.odom_valid else 'NO', travel_m, use_s, use_t,
             )

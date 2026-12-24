@@ -345,7 +345,7 @@ def render_radar_bgr(ranges_canon, valid_canon, size=340, max_range_m=2.4,
                      vehicle_len_m=0.25, vehicle_wid_m=0.16,
                      stop_dist_m=0.24, avoid_dist_m=0.72,
                      steer_cmd=0.0, throttle_cmd=0.0, target_angle_deg=None,
-                     status_lines=None):
+                     status_lines=None, recon_canon=None, recon_mask=None):
     import cv2
 
     img = np.full((size, size, 3), (18, 22, 30), dtype=np.uint8)
@@ -377,6 +377,26 @@ def render_radar_bgr(ranges_canon, valid_canon, size=340, max_range_m=2.4,
         tx_g = int(round(cx - math.sin(tr) * min(max_range_m, 1.3) * ppm))
         ty_g = int(round(cy - math.cos(tr) * min(max_range_m, 1.3) * ppm))
         cv2.line(img, (cx, cy), (tx_g, ty_g), (0, 220, 255), 2)
+
+    # Lop tai tao goc liec (mask==2, vang cam) & lop tuong co dinh PersistentOccupancyMap (mask==3, xanh duong)
+    if recon_canon is not None and recon_mask is not None:
+        nr = len(recon_canon)
+        ang_r = canonical_angles_rad(nr)
+        for i in range(nr):
+            mk = int(recon_mask[i])
+            if mk < 2:
+                continue
+            d = float(recon_canon[i])
+            if d <= 0.05 or d > max_range_m:
+                continue
+            a = float(ang_r[i])
+            px = int(round(cx - d * math.sin(a) * ppm))
+            py = int(round(cy - d * math.cos(a) * ppm))
+            if 0 <= px < size and 0 <= py < size:
+                if mk == 3:
+                    cv2.circle(img, (px, py), 2, (248, 189, 56), -1)
+                else:
+                    cv2.circle(img, (px, py), 2, (11, 158, 245), -1)
 
     n = len(ranges_canon)
     ang_rad = canonical_angles_rad(n)
@@ -623,6 +643,13 @@ def _read_exact(ser, n, timeout_s=1.0):
     return bytes(buf)
 
 
+RPLIDAR_CMD_STOP = b'\xa5\x25'
+RPLIDAR_CMD_SCAN = b'\xa5\x20'
+RPLIDAR_CMD_EXPRESS_LEGACY = b'\xa5\x82\x05\x00\x00\x00\x00\x00\x22'
+RPLIDAR_DESC_SCAN = b'\xa5\x5a\x05\x00\x00\x40\x81'
+RPLIDAR_DESC_EXPRESS_LEGACY = b'\xa5\x5a\x54\x00\x00\x40\x82'
+
+
 def _find_descriptor(ser, target_desc, timeout_s=1.2):
     """Tim chinh xac 7-byte header SLAMTEC trong luong UART (bo qua byte rac con sot trong FIFO)."""
     buf = bytearray()
@@ -641,6 +668,34 @@ def _find_descriptor(ser, target_desc, timeout_s=1.2):
         else:
             time.sleep(0.005)
     return None
+
+
+def _find_any_descriptor(ser, target_descs, timeout_s=1.2):
+    """Tim 1 trong nhieu header 7-byte SLAMTEC trong luong UART -> (matched_key, remainder_bytes)."""
+    buf = bytearray()
+    max_tlen = max(len(d) for d in target_descs.values())
+    deadline = time.monotonic() + float(timeout_s)
+    while time.monotonic() < deadline:
+        avail = getattr(ser, 'in_waiting', 0)
+        chunk = ser.read(max(1, min(64, avail)) if avail else 1)
+        if chunk:
+            buf.extend(chunk)
+            best_idx = -1
+            best_key = None
+            best_len = 0
+            for key, desc in target_descs.items():
+                idx = buf.find(desc)
+                if idx >= 0 and (best_idx < 0 or idx < best_idx):
+                    best_idx = idx
+                    best_key = key
+                    best_len = len(desc)
+            if best_key is not None:
+                return best_key, bytes(buf[best_idx + best_len:])
+            if len(buf) > 512:
+                del buf[:-max_tlen]
+        else:
+            time.sleep(0.005)
+    return None, None
 
 
 def probe_rplidar_serial(port, baudrate):
@@ -729,19 +784,87 @@ def parse_rplidar_packet5(pkt5):
     return True, new_scan, quality, angle_deg_cw, dist_m
 
 
+def parse_rplidar_express_capsule84(pkt84):
+    """Giai ma 1 goi Express Scan Legacy 84 byte (SLAMTEC 0x82, 4kHz = 32 tia/capsule).
+
+    Tra ve (ok, new_scan, start_angle_deg_cw, distances_m[32], dthetas_deg[32]).
+    """
+    if len(pkt84) < 84:
+        return False, False, 0.0, None, None
+    b = bytearray(pkt84[:84])
+    if ((b[0] >> 4) != 0x0A) or ((b[1] >> 4) != 0x05):
+        return False, False, 0.0, None, None
+    recv_chk = (b[0] & 0x0F) | ((b[1] & 0x0F) << 4)
+    calc_chk = 0
+    for val in b[2:84]:
+        calc_chk ^= val
+    if calc_chk != recv_chk:
+        return False, False, 0.0, None, None
+
+    new_scan = bool(b[3] & 0x80)
+    start_angle_deg = float(b[2] | ((b[3] & 0x7F) << 8)) / 64.0
+    if start_angle_deg > 360.5:
+        return False, False, 0.0, None, None
+
+    dists = []
+    dthetas = []
+    for pos in range(16):
+        off = 4 + pos * 5
+        b0 = b[off]
+        b1 = b[off + 1]
+        b2 = b[off + 2]
+        b3 = b[off + 3]
+        b4 = b[off + 4]
+
+        d1_mm = (b0 >> 2) | (b1 << 6)
+        s1 = -1.0 if (b0 & 0x02) else 1.0
+        dt1_mag = (b4 & 0x0F) | ((b0 & 0x01) << 4)
+        dists.append(float(d1_mm) / 1000.0)
+        dthetas.append(s1 * (float(dt1_mag) / 8.0))
+
+        d2_mm = (b2 >> 2) | (b3 << 6)
+        s2 = -1.0 if (b2 & 0x02) else 1.0
+        dt2_mag = ((b4 >> 4) & 0x0F) | ((b2 & 0x01) << 4)
+        dists.append(float(d2_mm) / 1000.0)
+        dthetas.append(s2 * (float(dt2_mag) / 8.0))
+    return True, new_scan, start_angle_deg, dists, dthetas
+
+
+def unpack_express_capsule_points(prev_cap, curr_cap):
+    """Noi suy 32 diem (new_scan_flag, angle_deg_cw, dist_m) tu 2 capsule Express lien tiep."""
+    p_new, p_start, p_dists, p_dthetas = prev_cap
+    _c_new, c_start, _c_dists, _c_dthetas = curr_cap
+    diff_deg = (float(c_start) - float(p_start)) % 360.0
+    if diff_deg > 90.0:
+        return []
+    step_deg = diff_deg / 32.0
+    pts = []
+    for k in range(32):
+        ang_cw = (float(p_start) + step_deg * float(k) - float(p_dthetas[k])) % 360.0
+        pts.append((bool(p_new and k == 0), ang_cw, float(p_dists[k])))
+    return pts
+
+
 class SerialRplidarSource(object):
     """Doc truc tiep SLAMTEC RPLIDAR (A1/A2/A3/C1) bang `pyserial` thuan — KHONG can ROS!
 
+    Ho tro 2 che do quet:
+      - `scan_mode='express'` (MAC DINH): mo khoa Express Scan 0x82 (4,000 tia/giay = ~500 tia/vong @ 7.9Hz,
+        gap 2x Standard!), tu dong fallback an toan ve Standard 0x20 neu firmware khong ho tro!
+      - `scan_mode='standard'`: che do chuan 0x20 (2,000 tia/giay = ~250 tia/vong).
+
     Ho tro `external_power_switch=True` (cong tac nguon vat ly ngoai):
-      - Phan mem CHI ket noi / ngat luong du lieu scan (`A5 20` / `A5 25`),
+      - Phan mem CHI ket noi / ngat luong du lieu scan (`A5 82` / `A5 20` / `A5 25`),
       - KHONG dat `dtr = True` hay tat motor bang PWM=0 khi ngat ket noi!
     """
 
     def __init__(self, port='auto', baudrate=0, external_power_switch=True,
-                 serial_factory=None):
+                 scan_mode='express', serial_factory=None):
         self.port = str(port or 'auto')
         self.baudrate = int(baudrate or 0)
         self.external_power_switch = bool(external_power_switch)
+        self.scan_mode = str(scan_mode or 'express').lower()
+        self.active_scan_mode = 'standard'
         self._serial_factory = serial_factory
         self.backend = 'serial'
         self.device_info = None
@@ -778,41 +901,150 @@ class SerialRplidarSource(object):
             self._ser.dtr = False
         except Exception:
             pass
-        self._ser.write(b'\xa5\x25')  # STOP de don luong cu
+        self._ser.write(RPLIDAR_CMD_STOP)  # STOP de don luong cu
         time.sleep(0.15)
         if (not self.external_power_switch) and self.device_info and int(self.device_info.get('model', 0)) >= 0x20:
             self._ser.write(_rplidar_pwm_cmd(660))
             time.sleep(0.15)
         self._ser.reset_input_buffer()
-        self._ser.write(b'\xa5\x20')  # START STANDARD SCAN
 
-        scan_desc = b'\xa5\x5a\x05\x00\x00\x40\x81'
-        rem = _find_descriptor(self._ser, scan_desc, timeout_s=1.5)
+        rem = None
+        want_express = self.scan_mode in ('express', 'auto')
+        if want_express:
+            self._ser.write(RPLIDAR_CMD_EXPRESS_LEGACY)
+            matched, rem = _find_any_descriptor(
+                self._ser,
+                {'express': RPLIDAR_DESC_EXPRESS_LEGACY, 'standard': RPLIDAR_DESC_SCAN},
+                timeout_s=0.95,
+            )
+            if matched == 'express':
+                self.active_scan_mode = 'express'
+            elif matched == 'standard':
+                self.active_scan_mode = 'standard'
+            else:
+                print('[LIDAR] Express 0x82 khong phan hoi tren %s -> fallback sang Standard 0x20!' % self.port)
+                self._ser.write(RPLIDAR_CMD_STOP)
+                time.sleep(0.10)
+                self._ser.reset_input_buffer()
+                self._ser.write(RPLIDAR_CMD_SCAN)
+                rem = _find_descriptor(self._ser, RPLIDAR_DESC_SCAN, timeout_s=1.2)
+                self.active_scan_mode = 'standard'
+        else:
+            self._ser.write(RPLIDAR_CMD_SCAN)
+            rem = _find_descriptor(self._ser, RPLIDAR_DESC_SCAN, timeout_s=1.5)
+            self.active_scan_mode = 'standard'
+
         if rem is None:
             self.stop()
-            raise IOError('RPLIDAR (%s @ %d) khong phan hoi lenh SCAN (`A5 20`). '
+            raise IOError('RPLIDAR (%s @ %d) khong phan hoi lenh SCAN (`A5 82`/`A5 20`). '
                           'Kiem tra cong tac vat ly LiDAR da bat chua!' % (self.port, self.baudrate))
 
-        print('[LIDAR] Ket noi RPLIDAR %s @ %d baud (model=0x%02x, cong_tac_ngoai=%s)!' % (
-            self.port, self.baudrate, int(self.device_info.get('model', 0)), self.external_power_switch))
+        mode_str = 'EXPRESS 0x82 (4kHz)' if self.active_scan_mode == 'express' else 'STANDARD 0x20 (2kHz)'
+        print('[LIDAR] Ket noi RPLIDAR %s @ %d baud (model=0x%02x, %s, cong_tac_ngoai=%s)!' % (
+            self.port, self.baudrate, int(self.device_info.get('model', 0)), mode_str, self.external_power_switch))
         self._init_rem = rem
         self._stopped = False
-        self._thread = threading.Thread(target=self._loop)
+        target = self._loop_express if self.active_scan_mode == 'express' else self._loop
+        self._thread = threading.Thread(target=target)
         self._thread.daemon = True
         self._thread.start()
         return self
 
     def _emit_scan(self, bins, n_raw, n_valid):
+        n_b = int(len(bins))
+        ang_inc = (2.0 * math.pi) / float(n_b)
         with self._lock:
             self._count += 1
             self.last_raw_pkts = int(n_raw)
             self.last_valid_hits = int(n_valid)
             self._latest = LidarFrame(
                 ts_unix=time.time(), ts_mono=time.monotonic(),
-                angle_min=-math.pi, angle_max=math.pi - math.radians(1.0),
-                angle_increment=math.radians(1.0),
+                angle_min=-math.pi, angle_max=math.pi - ang_inc,
+                angle_increment=ang_inc,
                 range_min=0.12, range_max=12.0, ranges=bins.copy(), seq=self._count,
             )
+
+    def _loop_express(self):
+        """Vong doc Express Scan Legacy 84-byte (4,000 samples/s -> 720 bin 0.5 deg, giu tron vat manh)."""
+        buf = bytearray(getattr(self, '_init_rem', b'') or b'')
+        n_bins = 720
+        bins = np.full(n_bins, np.inf, dtype=np.float32)
+        n_raw = 0
+        n_valid = 0
+        prev_deg = -1.0
+        prev_cap = None
+        synced = False
+        last_emit_t = time.monotonic()
+        try:
+            while not self._stopped:
+                avail = getattr(self._ser, 'in_waiting', 0)
+                to_read = max(84, min(1680, avail)) if avail else 168
+                chunk = self._ser.read(to_read)
+                if chunk:
+                    buf.extend(chunk)
+                pos = 0
+                blen = len(buf)
+                while pos + 84 <= blen:
+                    if not synced:
+                        ok1, ns1, sa1, d1, dt1 = parse_rplidar_express_capsule84(buf[pos:pos + 84])
+                        if not ok1:
+                            pos += 1
+                            continue
+                        # Neu da co du 2 capsule, kiem tra luon sync nibble goi tiep theo de chong bat nham
+                        if pos + 86 <= blen:
+                            if ((buf[pos + 84] >> 4) != 0x0A) or ((buf[pos + 85] >> 4) != 0x05):
+                                pos += 1
+                                continue
+                        synced = True
+                        prev_cap = (ns1, sa1, d1, dt1)
+                        pos += 84
+                        continue
+
+                    ok, new_s, start_a, dists, dthetas = parse_rplidar_express_capsule84(buf[pos:pos + 84])
+                    if not ok:
+                        synced = False
+                        prev_cap = None
+                        pos += 1
+                        continue
+                    pos += 84
+                    curr_cap = (new_s, start_a, dists, dthetas)
+                    if prev_cap is None:
+                        prev_cap = curr_cap
+                        continue
+
+                    pts = unpack_express_capsule_points(prev_cap, curr_cap)
+                    prev_cap = curr_cap
+                    now_m = time.monotonic()
+                    for pt_new, deg_cw, dm in pts:
+                        wrapped = (prev_deg > 300.0 and deg_cw < 60.0)
+                        if (pt_new or wrapped) and n_raw >= 60:
+                            self._emit_scan(bins, n_raw, n_valid)
+                            bins.fill(np.inf)
+                            n_raw = 0
+                            n_valid = 0
+                            last_emit_t = now_m
+                        elif n_raw >= 80 and (now_m - last_emit_t) >= 0.35:
+                            self._emit_scan(bins, n_raw, n_valid)
+                            bins.fill(np.inf)
+                            n_raw = 0
+                            n_valid = 0
+                            last_emit_t = now_m
+
+                        prev_deg = deg_cw
+                        n_raw += 1
+                        if dm >= 0.05:
+                            deg_ccw = ((-deg_cw + 180.0) % 360.0) - 180.0
+                            bi = int(round((deg_ccw + 180.0) * (float(n_bins) / 360.0))) % n_bins
+                            if dm < bins[bi]:
+                                bins[bi] = dm
+                            n_valid += 1
+                if pos > 0:
+                    del buf[:pos]
+                if not chunk:
+                    time.sleep(0.002)
+        except Exception as exc:
+            if not self._stopped:
+                self.error = exc
 
     def _loop(self):
         buf = bytearray(getattr(self, '_init_rem', b'') or b'')
@@ -1057,6 +1289,7 @@ def build_lidar_source(kind='udp', cfg=None, **kwargs):
             port=kwargs.get('serial_port', lcfg.get('port', 'auto')),
             baudrate=kwargs.get('baudrate', lcfg.get('baudrate', 0)),
             external_power_switch=bool(kwargs.get('external_power_switch', lcfg.get('external_power_switch', True))),
+            scan_mode=str(kwargs.get('scan_mode', lcfg.get('scan_mode', 'express'))),
         )
     if k == 'synthetic':
         return SyntheticLidarSource(

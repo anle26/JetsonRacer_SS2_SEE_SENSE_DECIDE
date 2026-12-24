@@ -27,6 +27,10 @@ sys.path.insert(0, os.path.join(ROOT, 'src'))
 sys.path.insert(0, os.path.join(ROOT, 'tools'))
 
 from smart_city.lidar_io import (  # noqa: E402
+    RPLIDAR_CMD_EXPRESS_LEGACY,
+    RPLIDAR_CMD_SCAN,
+    RPLIDAR_DESC_EXPRESS_LEGACY,
+    RPLIDAR_DESC_SCAN,
     SerialRplidarSource,
     UdpLidarSource,
     _rplidar_pwm_cmd,
@@ -35,9 +39,12 @@ from smart_city.lidar_io import (  # noqa: E402
     load_sense_config,
     pack_cmd_vel_udp,
     pack_lidar_udp_packet,
+    parse_rplidar_express_capsule84,
     parse_rplidar_packet5,
+    render_radar_bgr,
     resample_scan_minpool,
     unpack_cmd_vel_udp,
+    unpack_express_capsule_points,
     unpack_lidar_udp_packet,
 )
 from smart_city.sense import (  # noqa: E402
@@ -425,6 +432,196 @@ def test_pure_pyserial_rplidar_parser():
     print('[OK] test_pure_pyserial_rplidar_parser (zero-install RPLIDAR + FIFO resync + cong tac ngoai)')
 
 
+def test_express_scan_capsule84_and_fallback():
+    # 1. Ham dong goi 1 capsule Express Scan Legacy 84 byte chuan SLAMTEC 0x82
+    def _mk_cap84(new_scan, start_deg, dists_mm, dthetas_deg):
+        assert len(dists_mm) == 32 and len(dthetas_deg) == 32
+        payload = bytearray()
+        sa_q6 = int(round((start_deg % 360.0) * 64.0)) & 0x7FFF
+        if new_scan:
+            sa_q6 |= 0x8000
+        payload.append(sa_q6 & 0xFF)
+        payload.append((sa_q6 >> 8) & 0xFF)
+        for pos in range(16):
+            d1 = int(dists_mm[2 * pos]) & 0x3FFF
+            d2 = int(dists_mm[2 * pos + 1]) & 0x3FFF
+            dt1_v = float(dthetas_deg[2 * pos])
+            dt2_v = float(dthetas_deg[2 * pos + 1])
+            s1 = 1 if dt1_v < 0.0 else 0
+            s2 = 1 if dt2_v < 0.0 else 0
+            m1 = min(31, int(round(abs(dt1_v) * 8.0)))
+            m2 = min(31, int(round(abs(dt2_v) * 8.0)))
+            w1 = (d1 << 2) | (s1 << 1) | ((m1 >> 4) & 0x01)
+            w2 = (d2 << 2) | (s2 << 1) | ((m2 >> 4) & 0x01)
+            off_b = (m1 & 0x0F) | ((m2 & 0x0F) << 4)
+            payload.extend([w1 & 0xFF, (w1 >> 8) & 0xFF, w2 & 0xFF, (w2 >> 8) & 0xFF, off_b])
+        chk = 0
+        for bv in payload:
+            chk ^= bv
+        hdr = bytearray([0xA0 | (chk & 0x0F), 0x50 | ((chk >> 4) & 0x0F)])
+        return bytes(hdr + payload)
+
+    # Kiem tra giai ma chinh xac + dau dtheta am/duong + wrap 350 -> 12 deg + tu choi checksum sai
+    d_a = [550 if k == 0 else 1800 for k in range(32)]
+    dt_a = [0.5 if (k % 2 == 0) else -1.25 for k in range(32)]
+    cap1 = _mk_cap84(False, 350.0, d_a, dt_a)
+    cap2 = _mk_cap84(True, 12.0, [1800] * 32, [0.0] * 32)
+    ok1, ns1, sa1, ds1, dts1 = parse_rplidar_express_capsule84(cap1)
+    ok2, ns2, sa2, ds2, dts2 = parse_rplidar_express_capsule84(cap2)
+    assert ok1 and (not ns1) and abs(sa1 - 350.0) < 0.02
+    assert ok2 and ns2 and abs(sa2 - 12.0) < 0.02
+    assert abs(ds1[0] - 0.550) < 0.002 and abs(dts1[0] - 0.5) < 0.01 and abs(dts1[1] - (-1.25)) < 0.01
+    bad_cap = bytearray(cap1)
+    bad_cap[10] ^= 0xFF
+    assert parse_rplidar_express_capsule84(bytes(bad_cap))[0] is False
+    pts = unpack_express_capsule_points((ns1, sa1, ds1, dts1), (ns2, sa2, ds2, dts2))
+    assert len(pts) == 32 and abs(pts[0][1] - 349.5) < 0.05 and abs(pts[0][2] - 0.55) < 0.002
+
+    # 2. Stream Express 0x82 day du 2 vong quet (co byte rac truoc descriptor & truoc capsule)
+    stream_exp = bytearray(b'\x99\x88\x77' + RPLIDAR_DESC_EXPRESS_LEGACY + b'\xFE')
+    for rev in range(2):
+        for ci in range(16):
+            sa = (ci * 22.5) % 360.0
+            d_list = []
+            for k in range(32):
+                ang = (sa + (22.5 / 32.0) * k) % 360.0
+                # Vat can phia truoc (0 deg) cach 0.55m, con lai 1.80m
+                is_front = (ang < 3.0) or (ang > 357.0)
+                d_list.append(550 if is_front else 1800)
+            stream_exp.extend(_mk_cap84(ci == 0, sa, d_list, [0.0] * 32))
+    # Them 1 capsule cua vong 3 de chot vong 2
+    stream_exp.extend(_mk_cap84(True, 0.0, [550] * 32, [0.0] * 32))
+
+    class _MockExpressSerial(object):
+        def __init__(self, data):
+            self._buf = bytearray(data)
+            self.dtr = True
+            self.cmds = []
+
+        @property
+        def in_waiting(self):
+            return len(self._buf)
+
+        def write(self, b):
+            self.cmds.append(bytes(b))
+            return len(b)
+
+        def reset_input_buffer(self):
+            pass
+
+        def read(self, n):
+            if not self._buf:
+                time.sleep(0.01)
+                return b''
+            out = bytes(self._buf[:n])
+            del self._buf[:n]
+            return out
+
+        def close(self):
+            pass
+
+    holder = {}
+
+    def _mk_exp():
+        holder['ser'] = _MockExpressSerial(stream_exp)
+        return holder['ser']
+
+    src = SerialRplidarSource(
+        port='mock_exp', baudrate=115200, external_power_switch=True,
+        scan_mode='express', serial_factory=_mk_exp,
+    )
+    src.start()
+    try:
+        assert src.active_scan_mode == 'express'
+        assert RPLIDAR_CMD_EXPRESS_LEGACY in holder['ser'].cmds
+        fr, cnt = src.read(wait_s=1.5)
+        assert fr is not None and cnt >= 1 and len(fr.ranges) == 720
+        r180, v180 = resample_scan_minpool(fr.ranges, fr.angle_min, fr.angle_increment, n_beams=180)
+        assert v180[90] == 1 and abs(float(r180[90]) - 0.55) < 0.02
+        assert int(v180.sum()) >= 175
+    finally:
+        src.stop()
+    assert holder['ser'].dtr is False
+
+    # 3. Kiem tra tu dong fallback sang Standard 0x20 neu thiet bi im lang truoc lenh 0x82
+    def _mk_pkt5(new_scan, quality, deg_cw, dist_m):
+        b0 = ((quality & 0x3F) << 2) | (0x01 if new_scan else 0x02)
+        aq6 = int(round(deg_cw * 64.0)) & 0x7FFF
+        b1 = ((aq6 & 0x7F) << 1) | 0x01
+        b2 = (aq6 >> 7) & 0xFF
+        dq2 = int(round(dist_m * 4000.0)) & 0xFFFF
+        return bytes(bytearray([b0, b1, b2, dq2 & 0xFF, (dq2 >> 8) & 0xFF]))
+
+    std_payload = bytearray(RPLIDAR_DESC_SCAN)
+    for k in range(60):
+        std_payload.extend(_mk_pkt5(k == 0, 15, k * 6.0, 0.62 if k == 0 else 1.70))
+    std_payload.extend(_mk_pkt5(True, 15, 0.0, 0.62))
+
+    class _MockFallbackSerial(object):
+        def __init__(self):
+            self._buf = bytearray()
+            self.dtr = True
+            self.cmds = []
+
+        @property
+        def in_waiting(self):
+            return len(self._buf)
+
+        def write(self, b):
+            cb = bytes(b)
+            self.cmds.append(cb)
+            if cb == RPLIDAR_CMD_SCAN:
+                self._buf.extend(std_payload)
+            return len(b)
+
+        def reset_input_buffer(self):
+            self._buf = bytearray()
+
+        def read(self, n):
+            if not self._buf:
+                time.sleep(0.01)
+                return b''
+            out = bytes(self._buf[:n])
+            del self._buf[:n]
+            return out
+
+        def close(self):
+            pass
+
+    fb_holder = {}
+
+    def _mk_fb():
+        fb_holder['ser'] = _MockFallbackSerial()
+        return fb_holder['ser']
+
+    src_fb = SerialRplidarSource(
+        port='mock_fb', baudrate=115200, external_power_switch=True,
+        scan_mode='express', serial_factory=_mk_fb,
+    )
+    src_fb.start()
+    try:
+        assert src_fb.active_scan_mode == 'standard'
+        assert RPLIDAR_CMD_EXPRESS_LEGACY in fb_holder['ser'].cmds
+        assert RPLIDAR_CMD_SCAN in fb_holder['ser'].cmds
+        fr2, cnt2 = src_fb.read(wait_s=1.5)
+        assert fr2 is not None and cnt2 >= 1
+        r180_2, v180_2 = resample_scan_minpool(fr2.ranges, fr2.angle_min, fr2.angle_increment, n_beams=180)
+        assert v180_2[90] == 1 and abs(float(r180_2[90]) - 0.62) < 0.02
+    finally:
+        src_fb.stop()
+
+    # 4. Kiem tra ve radar co lop tai tao (mask==2) va tuong co dinh PersistentMap (mask==3)
+    r360 = np.full(360, 1.5, dtype=np.float32)
+    v360 = np.ones(360, dtype=np.uint8)
+    rc180 = np.full(180, 1.2, dtype=np.float32)
+    rm180 = np.zeros(180, dtype=np.uint8)
+    rm180[45:60] = 2
+    rm180[120:135] = 3
+    img = render_radar_bgr(r360, v360, recon_canon=rc180, recon_mask=rm180)
+    assert img.shape == (340, 340, 3)
+    print('[OK] test_express_scan_capsule84_and_fallback (Express 0x82 + 720-bin + fallback 0x20 + pinned radar)')
+
+
 def test_keyboard_wasd_ramp_and_web_server():
     try:
         from urllib.request import Request, urlopen
@@ -538,13 +735,14 @@ def test_sparse_recon_and_manhattan_odom():
 def main():
     test_minpool_and_udp()
     test_pure_pyserial_rplidar_parser()
+    test_express_scan_capsule84_and_fallback()
     test_lidar_gap_navigator()
     test_sparse_recon_and_manhattan_odom()
     test_cli_calib_collect_inspect()
     test_unified_two_tab_ui()
     test_auto_scan_cadence_with_slow_radar_and_scan_loss()
     test_keyboard_wasd_ramp_and_web_server()
-    print('\n=== TAT CA 8/8 TEST BAI 2 SENSE & GIAO DIEN 2 TAB + WASD PASS 100%! ===')
+    print('\n=== TAT CA 9/9 TEST BAI 2 SENSE & GIAO DIEN 2 TAB + EXPRESS 0x82 + WASD PASS 100%! ===')
     return 0
 
 

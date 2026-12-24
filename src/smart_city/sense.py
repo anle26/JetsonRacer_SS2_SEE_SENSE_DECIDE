@@ -400,6 +400,102 @@ class PersistentOccupancyMap(object):
             wx, wy, lo = wx[::step], wy[::step], lo[::step]
         return [(round(float(wx[i]), 3), round(float(wy[i]), 3), round(float(lo[i]), 1)) for i in range(int(wx.size))]
 
+    def snapshot_region(self, center_xy, sim_t, travel_dist_m=0.0,
+                        has_true_odom=False, radius_m=2.10, min_log_odds=1.85, max_pts=420):
+        """Chup lai ban do tuong LiDAR da ve quanh 1 giao lo (vd cua vao duong so 2) de luu theo Checkpoint."""
+        cx, cy = float(center_xy[0]), float(center_xy[1])
+        x0, x1, y0, y1 = self._local_slice(cx, cy, radius_m=radius_m)
+        if x1 <= x0 or y1 <= y0:
+            return []
+        max_tr = self.max_travel_odom_m if has_true_odom else self.max_travel_scan_m
+        sub_lo = self.log_odds[y0:y1, x0:x1]
+        sub_t = self.last_t[y0:y1, x0:x1]
+        sub_s = self.last_s[y0:y1, x0:x1]
+        confirmed = (
+            (sub_lo >= float(min_log_odds))
+            & ((float(sim_t) - sub_t) <= self.max_age_s)
+            & ((float(travel_dist_m) - sub_s) <= max_tr)
+        )
+        if not np.any(confirmed):
+            return []
+        wx = self.hit_wx[y0:y1, x0:x1][confirmed]
+        wy = self.hit_wy[y0:y1, x0:x1][confirmed]
+        lo = sub_lo[confirmed]
+        r2 = (wx - cx) ** 2 + (wy - cy) ** 2
+        in_r = r2 <= (float(radius_m) * float(radius_m))
+        if not np.any(in_r):
+            return []
+        wx, wy, lo = wx[in_r], wy[in_r], lo[in_r]
+        n = int(wx.size)
+        if n > max_pts:
+            step = max(1, n // max_pts)
+            wx, wy, lo = wx[::step], wy[::step], lo[::step]
+        return [(round(float(wx[i]), 3), round(float(wy[i]), 3), round(float(lo[i]), 2)) for i in range(int(wx.size))]
+
+    @staticmethod
+    def merge_snapshots(existing_pts, new_pts, res_m=0.04, max_pts=480):
+        """Hop nhat dan cac diem tuong quet duoc khi xe di ngang qua cua duong so 2 (khong trung lap o 4cm)."""
+        if not new_pts:
+            return list(existing_pts or [])
+        inv_res = 1.0 / max(0.01, float(res_m))
+        cells = {}
+        for pt in (existing_pts or []):
+            gx = int(math.floor(float(pt[0]) * inv_res + 0.5))
+            gy = int(math.floor(float(pt[1]) * inv_res + 0.5))
+            cells[(gx, gy)] = (float(pt[0]), float(pt[1]), float(pt[2]))
+        for pt in new_pts:
+            wx, wy, lo = float(pt[0]), float(pt[1]), float(pt[2])
+            gx = int(math.floor(wx * inv_res + 0.5))
+            gy = int(math.floor(wy * inv_res + 0.5))
+            prev = cells.get((gx, gy))
+            if prev is None:
+                cells[(gx, gy)] = (wx, wy, lo)
+            else:
+                cells[(gx, gy)] = (
+                    0.5 * (prev[0] + wx),
+                    0.5 * (prev[1] + wy),
+                    max(prev[2], lo),
+                )
+        out = [
+            (round(v[0], 3), round(v[1], 3), round(v[2], 2))
+            for v in cells.values()
+        ]
+        if len(out) > max_pts:
+            out.sort(key=lambda item: item[2], reverse=True)
+            out = out[:max_pts]
+        return out
+
+    def restore_snapshot(self, pts, sim_t, travel_dist_m=0.0):
+        """Nap lai ban do tuong da luu tai Checkpoint (vd duong so 2) vao luoi PersistentOccupancyMap khi quay ve."""
+        if not pts:
+            return 0
+        inv_res = 1.0 / self.res_m
+        sz = self.size_cells
+        half = self.half
+        sim_t = float(sim_t)
+        s_now = float(travel_dist_m)
+        restored = 0
+        for pt in pts:
+            wx, wy, lo = float(pt[0]), float(pt[1]), float(pt[2])
+            gx = int(math.floor(wx * inv_res + 0.5)) + half
+            gy = int(math.floor(wy * inv_res + 0.5)) + half
+            if 0 <= gx < sz and 0 <= gy < sz:
+                old_lo = float(self.log_odds[gy, gx])
+                # Khong bao gio ghi de len vung KHONG GIAN TRONG da duoc tia do that xac nhan (chong troi odom)
+                if old_lo < -0.15:
+                    continue
+                target_lo = min(2.65, max(2.05, lo))
+                if old_lo < 1.85:
+                    self.log_odds[gy, gx] = target_lo
+                    self.hit_wx[gy, gx] = wx
+                    self.hit_wy[gy, gx] = wy
+                else:
+                    self.log_odds[gy, gx] = max(old_lo, target_lo)
+                self.last_t[gy, gx] = sim_t
+                self.last_s[gy, gx] = s_now
+                restored += 1
+        return restored
+
 
 TemporalLocalMap = PersistentOccupancyMap
 
@@ -586,8 +682,8 @@ class LidarGapNavigator(object):
             'junction_bias': 0.0,        # 0 = trung lap, +1 = uu tien trai (CCW), -1 = uu tien phai (CW)
             'use_scan_recon': 1.0,       # 1 = bat sua lo thua + tuong goc liec (RPLIDAR A1M8)
             'use_scan_odom': 1.0,        # 1 = tu dong uoc luong odom khi Odom=NO
-            'use_anchor_memory': 1.0,    # 1 = bat Diem Neo Nga Ba + lui bam dau vet + Tuong Ao khoa ngo cut
-            'use_deadend_lookahead': 1.0,# 1 = nhin truoc ngo cut hinh chu U (chan truoc + kin 2 ben) -> uu tien cua som
+            'use_anchor_memory': 1.0,    # 1 = bat Diem Neo Nga Ba + lui bam dau vet + Tuong Ao khoa ngo cut (chi khi vao gan xac nhan)
+            'use_deadend_lookahead': 0.0,# 0 = TAT mac dinh (tranh ao tuong ngo cut tu xa tren Formex/goc cua L)
             'deadend_lookahead_m': 2.55, # tam nhin truoc ngo cut phia truoc (m)
             'deadend_confirm_frames': 2.0, # so scan lien tiep xac nhan de chong khe gia / khuc cua gia
             'use_adaptive_speed': 1.0,   # 1 = thang chac chan chay nhanh, sap cua/chua chac chay cham de quet
@@ -858,6 +954,14 @@ class LidarGapNavigator(object):
         junction_id, revisit = self.junction_map.observe(junction_xy, ayaw, open_turns)
         if not revisit and any(math.hypot(ax - a['x'], ay - a['y']) < 0.52 for a in self.anchors):
             return
+        snap_pts = []
+        if float(self.params.get('use_temporal_map', 1.0)) >= 0.5 and self.odom_source != 'none':
+            snap_pts = self.temporal_map.snapshot_region(
+                junction_xy, sim_t,
+                travel_dist_m=self.travel_dist_m,
+                has_true_odom=(self.odom_source == 'odom'),
+                radius_m=2.10,
+            )
         anc = {
             'id': self._next_anchor_id,
             'x': ax, 'y': ay, 'yaw': ayaw,
@@ -869,13 +973,18 @@ class LidarGapNavigator(object):
             'other_open': other_open,
             'uses': 0,
             'bc_idx': idx,
+            'map_snapshot': snap_pts,
+            'map_sealed': False,
+            'save_travel_m': float(self.travel_dist_m),
         }
         self._next_anchor_id += 1
         self.anchors.append(anc)
         if len(self.anchors) > 25:
             self.anchors = self.anchors[-25:]
         node_label = ' (J%d)' % junction_id if junction_id is not None else ''
-        self._log(sim_t, 'DAT CHECKPOINT A%d%s truoc cua re tai (%.2f, %.2f)' % (anc['id'], node_label, ax, ay))
+        map_lbl = (' [luu %d diem map]' % len(snap_pts)) if snap_pts else ''
+        self._log(sim_t, 'DAT CHECKPOINT A%d%s truoc cua re tai (%.2f, %.2f)%s' % (
+            anc['id'], node_label, ax, ay, map_lbl))
         if revisit:
             return anc, open_turns
 
@@ -917,6 +1026,18 @@ class LidarGapNavigator(object):
         self._checkpoint_status = status
         return along, status['state'] in ('arrived', 'crossed')
 
+    def _restore_anchor_map(self, anchor, sim_t):
+        if float(self.params.get('use_temporal_map', 1.0)) < 0.5:
+            return 0
+        snap = anchor.get('map_snapshot') if anchor is not None else None
+        if not snap:
+            return 0
+        # Gioi han do troi odom khi nap lai map cu: voi /odom tin toi 12m, voi scan_match tin toi 5.2m khu hoi!
+        max_ds = 12.0 if self.odom_source == 'odom' else 5.2
+        if (self.travel_dist_m - float(anchor.get('save_travel_m', 0.0))) > max_ds:
+            return 0
+        return self.temporal_map.restore_snapshot(snap, sim_t, travel_dist_m=self.travel_dist_m)
+
     def _begin_anchor_backtrack(self, sim_t, front_m, gap_m):
         if float(self.params['use_anchor_memory']) < 0.5:
             return False
@@ -934,8 +1055,10 @@ class LidarGapNavigator(object):
         self._branch_approach_yaw = None
         self.mode = 'ANCHOR_BACKTRACK'
         self._prev_steer, self._prev_thr = 0.0, -0.18
-        self._log(sim_t, 'NGO CUT / VAT CAN KIN (Fn=%.2f gap=%.2f) -> lui ve CHECKPOINT A%d' % (
-            front_m, gap_m, anchor['id']))
+        n_rest = self._restore_anchor_map(anchor, sim_t)
+        rest_s = (' (nap %d diem map A%d)' % (n_rest, anchor['id'])) if n_rest > 0 else ''
+        self._log(sim_t, 'NGO CUT / VAT CAN KIN (Fn=%.2f gap=%.2f) -> lui ve CHECKPOINT A%d%s' % (
+            front_m, gap_m, anchor['id'], rest_s))
         return True
 
     def _aim_at_branch(self, anchor, turn_sign):
@@ -992,10 +1115,12 @@ class LidarGapNavigator(object):
         self._opening_candidate = [None, None]
         self._checkpoint_settle_s = 0.25
         self.mode = 'CHECKPOINT_STOP'
+        n_rest = self._restore_anchor_map(anchor, sim_t)
         status = self._checkpoint_status
         reason = 'cat vach' if status['state'] == 'crossed' else 'vao vung dung'
-        self._log(sim_t, 'DA VE CHECKPOINT A%d (%s, doc %+.2fm, ngang %+.2fm) -> dung lui' % (
-            anchor['id'], reason, status['along_m'], status['lateral_m']))
+        rest_s = (' | nap %d diem map duong re' % n_rest) if n_rest > 0 else ''
+        self._log(sim_t, 'DA VE CHECKPOINT A%d (%s, doc %+.2fm, ngang %+.2fm)%s -> dung lui' % (
+            anchor['id'], reason, status['along_m'], status['lateral_m'], rest_s))
 
     def _seal_dead_end_branch(self, sim_t, anchor_ref=None, blocked_yaw=None):
         """Cam Tuong Ao vuong goc bit kin mieng nhanh cut sau khi da lui ve toi Diem Neo Nga Ba."""
@@ -1829,7 +1954,7 @@ class LidarGapNavigator(object):
             )
             self._update_loop_tracker((self.est_pose[0], self.est_pose[1]), sim_t)
 
-        # 0b. Ban do luoi co dinh diem da quet (PersistentOccupancyMap: giu tuong 25s / 4.5m di chuyen!)
+        # 0b. Ban do luoi co dinh diem da quet (PersistentOccupancyMap: giu tuong 20s / 2.0m + luu map rieng tung nga ba!)
         if float(self.params.get('use_temporal_map', 1.0)) >= 0.5 and self.odom_source != 'none':
             fused_r, fused_m = self.temporal_map.update_and_fuse(
                 ranges_180, valid_180, self.est_pose, sim_t,
@@ -1837,6 +1962,27 @@ class LidarGapNavigator(object):
                 max_range_m=rmax,
                 has_true_odom=(self.odom_source == 'odom'),
             )
+            # Khi xe vua di ngang qua mieng duong re (vd duong so 2, cach junction <= 0.85m),
+            # tiep tuc bo sung cac diem tuong quet vuong goc vao ban do luu cua Checkpoint A_i!
+            if self.anchors and self.mode in ('FTG_CRUISE', 'FTG_AVOID', 'ONNX_POLICY') and self._prev_thr > 0.0:
+                ex_m, ey_m, _ = self.est_pose
+                for anc_m in self.anchors[-3:]:
+                    if anc_m.get('map_sealed', False):
+                        continue
+                    jx_m, jy_m = anc_m['junction_xy']
+                    dj_m = math.hypot(ex_m - jx_m, ey_m - jy_m)
+                    if dj_m <= 0.85:
+                        fresh_snap = self.temporal_map.snapshot_region(
+                            (jx_m, jy_m), sim_t,
+                            travel_dist_m=self.travel_dist_m,
+                            has_true_odom=(self.odom_source == 'odom'),
+                            radius_m=2.10,
+                        )
+                        anc_m['map_snapshot'] = self.temporal_map.merge_snapshots(
+                            anc_m.get('map_snapshot', []), fresh_snap, res_m=self.temporal_map.res_m
+                        )
+                    elif dj_m >= 0.95:
+                        anc_m['map_sealed'] = True
             if float(self.params.get('use_scan_recon', 1.0)) >= 0.5:
                 recon_r, recon_m_interp = reconstruct_sparse_scan(
                     fused_r, (fused_m > 0).astype(np.uint8), max_range_m=rmax
@@ -2110,8 +2256,13 @@ class LidarGapNavigator(object):
             self._dead_end_confirm_hits += 1
         else:
             self._dead_end_confirm_hits = 0
+        m_f35 = np.abs(ang_deg) <= 35.0
+        front_max35 = float(np.max(recon_r[m_f35])) if np.any(m_f35) else min_fn
+        need_confirm = 3 if front_max35 >= 0.90 else 2
         true_blocked_ahead = bool(
-            raw_blocked_ahead and (self._dead_end_confirm_hits >= 2 or min_fn < 0.30)
+            raw_blocked_ahead
+            and (self._dead_end_confirm_hits >= need_confirm
+                 or (min_fn < 0.26 and front_max35 < 0.78))
         )
 
         # 1b. Dang re 90 deg & TIEN SAU VAO NHANH MOI sau khi lui ve Diem Neo (`BRANCH_TURN`):
@@ -2383,7 +2534,7 @@ class LidarGapNavigator(object):
         # Neu dang trong nhip POST_REV_COMMIT: chi giu huong thoat khi phia truoc chua rong han!
         if self._commit_rem_s > 0.0:
             self._commit_rem_s = max(0.0, self._commit_rem_s - dt)
-            if min_fn < 0.65 and abs(target_deg) > 22.0:
+            if min_fn < 0.42 or (min_fn < 0.65 and abs(target_deg) > 22.0):
                 raw_steer = 0.65 * self._commit_steer + 0.35 * raw_steer
             elif min_fn >= 0.85:
                 self._commit_rem_s = 0.0
