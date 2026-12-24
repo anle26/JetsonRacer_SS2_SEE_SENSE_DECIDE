@@ -8,6 +8,7 @@ Python 3.6 compatible.
 
 from __future__ import print_function
 
+import csv
 import io
 import json
 import math
@@ -16,6 +17,7 @@ import shutil
 import socket
 import sys
 import tempfile
+import threading
 import time
 
 import numpy as np
@@ -43,6 +45,7 @@ from smart_city.sense import (  # noqa: E402
     LidarScanMatcher2D,
     reconstruct_sparse_scan,
 )
+from smart_city.sense_ui import SenseLidarUI  # noqa: E402
 from smart_city.sense_web_drive import (  # noqa: E402
     KeyboardRampController,
     SenseKeyboardWebServer,
@@ -271,6 +274,75 @@ def test_unified_two_tab_ui():
     print('[OK] test_unified_two_tab_ui (Tab 1 SEE <-> Tab 2 SENSE interlock + Global E-STOP)')
 
 
+def test_auto_scan_cadence_with_slow_radar_and_scan_loss():
+    radar_entered = threading.Event()
+    release_radar = threading.Event()
+    commands_during_render = threading.Event()
+    scan_pause = threading.Event()
+    stopped = threading.Event()
+
+    class DryDriver(object):
+        def __init__(self):
+            self.positive = 0
+            self.throttle = 0.0
+
+        def set(self, steer, throttle):
+            self.throttle = throttle
+            if radar_entered.is_set() and throttle > 0.0:
+                self.positive += 1
+                if self.positive >= 2:
+                    commands_during_render.set()
+
+        def stop(self):
+            self.throttle = 0.0
+            stopped.set()
+
+    driver = DryDriver()
+    with tempfile.TemporaryDirectory(prefix='sense_scan_timing_') as log_dir:
+        panel = SenseLidarUI(lidar_source='synthetic', drive_mode='nvidia_shared',
+                             shared_driver=driver, log_dir=log_dir, widgets_mod=_FakeWidgetsMod)
+
+        def slow_radar(*_args):
+            radar_entered.set()
+            release_radar.wait(3.0)
+
+        panel._render_radar = slow_radar
+        try:
+            panel._on_open_lidar()
+            read = panel.source.read
+            next_scan = [0.0]
+            intervals = iter((0.11, 0.16, 0.13, 0.15))
+
+            def read_with_gaps(wait_s=0.0, last_seq=None):
+                if scan_pause.wait(wait_s) or time.monotonic() < next_scan[0]:
+                    return None, last_seq
+                next_scan[0] = time.monotonic() + next(intervals, 0.13)
+                return read(wait_s=0.0, last_seq=last_seq)
+
+            panel.source.read = read_with_gaps
+            panel._on_start_auto()
+            log_path = panel._run_logger.path
+            assert commands_during_render.wait(2.0), 'Radar chan nhan scan hoac lenh lai'
+            assert panel.control_state == 'AUTO' and driver.throttle > 0.0
+
+            scan_pause.set()
+            assert stopped.wait(1.0), 'Khong cat ga khi mat scan'
+            assert panel.control_state == 'IDLE' and driver.throttle == 0.0
+            scan_pause.clear()
+            time.sleep(0.16)
+            assert driver.throttle == 0.0 and panel._scan_timeouts == 1
+        finally:
+            release_radar.set()
+            panel.close()
+        with io.open(log_path, encoding='utf-8', newline='') as f:
+            rows = list(csv.DictReader(f))
+        assert len(rows) >= 3 and rows[-1]['mode'] == 'SCAN_TIMEOUT'
+        assert float(rows[-1]['scan_age_ms']) >= 350.0
+        assert all(0.0 <= float(row['scan_age_ms']) < 350.0 for row in rows[:-1])
+        assert all(float(row['throttle_sent']) > 0.0 for row in rows[:-1])
+    print('[OK] test_auto_scan_cadence_with_slow_radar_and_scan_loss')
+
+
 def test_pure_pyserial_rplidar_parser():
     # 1. Kiem tra checksum lenh motor PWM RPLIDAR A2/A3
     assert _rplidar_pwm_cmd(660) == b'\xa5\xf0\x02\x94\x02\xc1'
@@ -460,8 +532,9 @@ def main():
     test_sparse_recon_and_manhattan_odom()
     test_cli_calib_collect_inspect()
     test_unified_two_tab_ui()
+    test_auto_scan_cadence_with_slow_radar_and_scan_loss()
     test_keyboard_wasd_ramp_and_web_server()
-    print('\n=== TAT CA 7/7 TEST BAI 2 SENSE & GIAO DIEN 2 TAB + WASD PASS 100%! ===')
+    print('\n=== TAT CA 8/8 TEST BAI 2 SENSE & GIAO DIEN 2 TAB + WASD PASS 100%! ===')
     return 0
 
 
