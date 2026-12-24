@@ -205,14 +205,18 @@ class SmartCityEngine(object):
             for k in list(ctrl_params.keys()):
                 if k in sc_block:
                     ctrl_params[k] = float(sc_block[k])
+        road_roi_top = float(self.cfg.get('lane.road_roi_top', roi_top))
         warp_src = self.cfg.get('lane.warp_src', None)
         warp_margin = float(self.cfg.get('lane.warp_dst_margin', 0.32))
         if warp_src is not None:
             self.ctrl = SmartCityController(
                 params=ctrl_params, roi_top=roi_top, warp_src=warp_src, warp_margin=warp_margin,
+                road_roi_top=road_roi_top,
             )
         else:
             self.ctrl = SmartCityController(params=ctrl_params, roi_top=roi_top)
+            if road_roi_top != roi_top:
+                self.ctrl.set_road_roi_top(road_roi_top)
 
         self.driver = build_driver(driver_kind, self.cfg)
         self.grabber = None
@@ -295,11 +299,16 @@ class SmartCityEngine(object):
         with self._step_lock:
             if key == 'yolo_conf':
                 self.yolo_conf = float(val)
+            elif key == 'road_roi_top':
+                self.ctrl.set_road_roi_top(float(val))
             else:
                 self.ctrl.update_params({key: float(val)})
 
     def save_tuned_config(self, save_path='configs/smart_city_tuned.yaml'):
-        payload = {'smart_city': dict(self.ctrl.params)}
+        payload = {
+            'lane': {'road_roi_top': self.ctrl.road_roi_top, 'warp_src': self.ctrl.warp_src},
+            'smart_city': dict(self.ctrl.params),
+        }
         payload['smart_city']['yolo_conf'] = round(float(self.yolo_conf), 3)
         out_dir = os.path.dirname(os.path.abspath(save_path))
         if out_dir and not os.path.isdir(out_dir):
@@ -410,8 +419,8 @@ class SmartCityEngine(object):
             max_dt_up = max(0.03, 0.60 * dt)
             max_dt_dn = max(0.08, 3.0 * dt)
             self._sent_steer += max(-max_ds, min(max_ds, tgt_steer - self._sent_steer))
-            if cur_mode in ('WAIT_RED', 'STOP_HOLD', 'CONFLICT_PAUSE') and tgt_thr == 0.0:
-                # Cat ga ve 0 TUC THI khi dung den do / STOP de xe dung khit truoc vach khong troi da!
+            if cur_mode in ('WAIT_RED', 'STOP_HOLD', 'CONFLICT_PAUSE', 'POST_TURN_REVERSE') and tgt_thr == 0.0:
+                # Giu dung neutral khi chuyen pha ESC, dung den do hoac STOP.
                 self._sent_thr = 0.0
             else:
                 if cur_mode == 'POST_TURN_REVERSE':
@@ -486,9 +495,11 @@ class SmartCityEngine(object):
         panel1 = base.copy()
         if self._last_road_logits is not None:
             r_mask = (self._last_road_logits > 0.0).astype(np.uint8) * 255
-            r_up = cv2.resize(r_mask, (pw, ph - roi_y0), interpolation=cv2.INTER_NEAREST)
+            model_y0 = self.ctrl.model_roi_y0
+            r_up = cv2.resize(r_mask, (pw, ph - model_y0), interpolation=cv2.INTER_NEAREST)
             full_mask = np.zeros((ph, pw), dtype=np.uint8)
-            full_mask[roi_y0:, :] = r_up
+            full_mask[model_y0:, :] = r_up
+            full_mask[:roi_y0] = 0
             if use_clean and self.see_pre is not None and self.see_pre._map1 is not None:
                 full_mask = cv2.remap(
                     full_mask, self.see_pre._map1, self.see_pre._map2,
@@ -584,8 +595,8 @@ class SmartCityEngine(object):
         elif mode_txt == 'SWING_OUT_RIGHT':
             mode_txt = 'MO_CUA_PHAI (%.2f/%.2fs)' % (self.ctrl.swing_elapsed_s, self.ctrl.swing_target_s)
         elif mode_txt == 'POST_TURN_REVERSE':
-            tot_r = 0.28 + self.ctrl.reverse_target_s + float(self.ctrl.params.get('post_turn_scan_s', 0.25))
-            mode_txt = 'LUI_QUET_BIEN (%.1f/%.1fs)' % (self.ctrl.reverse_elapsed_s, tot_r)
+            reverse_labels = ('PHANH', 'GA 0', 'LUI THANG', 'QUET BIEN', 'XONG')
+            mode_txt = 'SAU CUA: ' + reverse_labels[self.ctrl.reverse_phase]
         elif mode_txt in ('TURN_LEFT', 'TURN_RIGHT'):
             mode_txt = '%s (%.1f/%.1fs)' % (mode_txt, self.ctrl.turn_elapsed_s, float(self.ctrl.params['turn_duration_s']))
         cv2.putText(panel2, 'FSM: %s' % mode_txt, (8, 22),
@@ -595,7 +606,10 @@ class SmartCityEngine(object):
         )
         cv2.putText(panel2, 'LATCH: %s' % latch_txt, (8, 42),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.44, (120, 255, 160), 1, cv2.LINE_AA)
-        yel_tag = 'YEL=OK' if self.ctrl.yellow_active else ('YEL=MAT' if self.ctrl.yellow_seen_rem_s > 0.0 else 'YEL=--')
+        if self.ctrl.yellow_active:
+            yel_tag = 'YEL=GIU' if self.ctrl.yellow_gap_t >= 0.14 else 'YEL=LAN'
+        else:
+            yel_tag = 'YEL=MAT' if self.ctrl.yellow_seen_rem_s > 0.0 else 'YEL=--'
         cv2.putText(panel2, 'OPEN L=%.2f F=%.2f R=%.2f d=%.0f | %s' % (
             op['left'], op['fwd'], op['right'], op.get('fwd_depth', 0.0), yel_tag),
             (8, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (215, 225, 235), 1, cv2.LINE_AA)

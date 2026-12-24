@@ -125,7 +125,8 @@ class _SenseRunCsvLogger(object):
 class SenseLidarUI(object):
     """Panel Bai 2 - SENSE (Thuan LiDAR 2D): chay thi tu hanh + thu data + luu map SLAM."""
 
-    AUTO_SCAN_TIMEOUT_S = 0.35
+    AUTO_SCAN_TIMEOUT_S = 0.75  # Chap nhan mat scan ngan; watchdog PCA mac dinh la 0.8s.
+    AUTO_MAX_SCAN_AGE_S = 0.35  # Khong tinh lenh moi tu scan qua 350ms.
     RADAR_INTERVAL_S = 0.25
 
     def __init__(self, lidar_source='udp', drive_mode='ros_cmd_vel',
@@ -770,14 +771,14 @@ class SenseLidarUI(object):
         with self._lock:
             started = time.monotonic()
             if (self.control_state != 'AUTO' or fr.ts_mono < self._start_t
-                    or started - fr.ts_mono >= self.AUTO_SCAN_TIMEOUT_S):
+                    or started - fr.ts_mono >= self.AUTO_MAX_SCAN_AGE_S):
                 return None
             sim_t = fr.ts_mono - self._start_t
             out = self.nav.step(r180, v180, dt if dt is not None else 0.10, sim_t,
                                 odom=fr.odom, odom_valid=fr.odom_valid)
             finished = time.monotonic()
             age = finished - fr.ts_mono
-            if age >= self.AUTO_SCAN_TIMEOUT_S:
+            if age >= self.AUTO_MAX_SCAN_AGE_S:
                 return None
             self._send_drive(out['steer'], out['throttle'])
             drive_ms = (time.monotonic() - finished) * 1000.0

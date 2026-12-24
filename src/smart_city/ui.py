@@ -28,6 +28,8 @@ SLIDER_SPECS = (
     ('right_turn_delay_s', 'DI THANG THEM re PHAI (s)', 0.00, 3.50, 0.05),
     ('right_swing_out_s', 'MO CUA re phai (s)', 0.00, 0.80, 0.05),
     ('alley_offset_s', 'TRE vao hem (mat vang) (s)', 0.00, 1.00, 0.05),
+    ('yellow_lane_offset_px', 'LECH PHAI vach vang (px)', -60.0, 60.0, 2.0),
+    ('road_roi_top', 'CHAN TROI Lane (y/H)', 0.34, 0.65, 0.01),
     ('turn_duration_s', 'THOI GIAN cua (>90 deg) (s)', 0.80, 4.50, 0.05),
     ('post_turn_reverse_s', 'LUI QUET BIEN sau cua (s)', 0.00, 1.50, 0.05),
     ('bev_auto_turn_depth', 'BEV TU CUA khi cut (px)', 0.0, 180.0, 5.0),
@@ -89,7 +91,12 @@ class SmartCityUI(object):
 
         sliders = []
         for key, label, mn, mx, step in SLIDER_SPECS:
-            val = self.engine.yolo_conf if key == 'yolo_conf' else float(self.engine.ctrl.params[key])
+            if key == 'road_roi_top':
+                val = self.engine.ctrl.road_roi_top
+            elif key == 'yolo_conf':
+                val = self.engine.yolo_conf
+            else:
+                val = float(self.engine.ctrl.params[key])
             sl = w.FloatSlider(
                 value=val, min=mn, max=mx, step=step, description=label,
                 style={'description_width': '185px'},

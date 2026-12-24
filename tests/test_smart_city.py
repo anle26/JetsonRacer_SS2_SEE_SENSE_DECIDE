@@ -18,6 +18,7 @@ import numpy as np
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, 'src'))
 
+from smart_city.config import load_config  # noqa: E402
 from smart_city.controller import SmartCityController  # noqa: E402
 from smart_city.decide import AckermannParkingSpec  # noqa: E402
 from smart_city.lane_model import LaneRoadModel, SmartCityRoadGuard  # noqa: E402
@@ -243,33 +244,40 @@ def test_fsm_see_sense_decide():
     o = ctrl.step(road_tight_l, [], 0.12, 12.34, ran_yolo=True)
     assert o['mode'] == 'TURN_RIGHT' and o['steer'] > 0.5, 'BEV guard must skip swing-out near left border: %s' % o['mode']
 
-    # 12. Tu dong LUI QUET BIEN sau khi cua (POST_TURN_REVERSE):
-    # 12a. Khong thay bien -> Phanh (<0) -> Neutral (0) -> Lui (<0) -> Dung quet (0) -> LANE_FOLLOW!
-    ctrl.reset()
-    ctrl.update_params({'left_turn_delay_s': 0.0, 'turn_duration_s': 0.40, 'alley_align_frac': 1.0, 'post_turn_reverse_s': 0.40, 'post_turn_scan_s': 0.20})
-    tl2 = [{'class_id': 2, 'class_name': 'sign_turn_left', 'conf': 0.9, 'h': 40.0, 'cx': 270.0}]
-    ctrl.step(road_str, tl2, 0.1, 13.0, ran_yolo=True)
-    ctrl.step(road_str, tl2, 0.1, 13.1, ran_yolo=True)
-    ctrl.step(road_str, [], 0.12, 13.22, ran_yolo=True)
-    ctrl.step(road_str, [], 0.12, 13.34, ran_yolo=True)  # starts TURN_LEFT (turn_elapsed=0.12)
-    for k in range(3):
-        o = ctrl.step(road_str, [], 0.10, 13.44 + k * 0.1, ran_yolo=True)
-    # Turn finished (0.42s >= 0.40s) with no latched sign -> MUST enter POST_TURN_REVERSE (brake pulse < 0)!
-    assert o['mode'] == 'POST_TURN_REVERSE' and o['throttle'] < 0.0 and o['steer'] == 0.0
-    o = ctrl.step(road_str, [], 0.10, 13.74, ran_yolo=True)  # 0.20s -> neutral pulse (0.0)
-    assert o['mode'] == 'POST_TURN_REVERSE' and o['throttle'] == 0.0
-    o = ctrl.step(road_str, [], 0.15, 13.89, ran_yolo=True)  # 0.35s -> reverse (<0.0)
-    assert o['mode'] == 'POST_TURN_REVERSE' and o['throttle'] < -0.15
-    # 12b. Trong luc lui quet, YOLO phat hien bien sign_turn_right -> khoa ngay & thoat som chay tien!
-    tr_found = [{'class_id': 3, 'class_name': 'sign_turn_right', 'conf': 0.88, 'h': 32.0, 'cx': 265.0}]
-    ctrl.step(road_str, tr_found, 0.10, 13.99, ran_yolo=True)
-    o = ctrl.step(road_str, tr_found, 0.10, 14.09, ran_yolo=True)
-    assert o['mode'] == 'ARM_TURN_RIGHT' and o['latched_sign'] == 'sign_turn_right'
+    # 12. Both turns complete the reverse sequence, even with the next sign latched.
+    for direction, previous_sign, next_sign in ((-1, tl, tr_s), (1, tr_s, tl)):
+        ctrl.reset()
+        ctrl.update_params({'turn_duration_s': 0.40, 'alley_align_frac': 1.0,
+                            'post_turn_reverse_s': 0.40, 'post_turn_scan_s': 0.20})
+        ctrl._start_turn(direction, previous_sign[0]['class_name'], 13.0, ctrl.debug_open, None)
+        ctrl.step(road_str, [], 0.10, 13.1)
+        ctrl.step(road_str, [], 0.10, 13.2)
+        ctrl.step(road_str, next_sign if direction < 0 else [], 0.10, 13.3)
+        o = ctrl.step(road_str, next_sign if direction < 0 else [], 0.10, 13.4)
+        assert o['mode'] == 'POST_TURN_REVERSE' and o['throttle'] == -0.18
+        if direction < 0:
+            assert o['latched_sign'] == next_sign[0]['class_name'], 'Next sign should already be latched'
+
+        commands = []
+        for i in range(10):
+            o = ctrl.step(road_str, next_sign, 0.10, 13.5 + i * 0.1)
+            assert o['mode'] == 'POST_TURN_REVERSE' and o['steer'] == 0.0
+            commands.append(o['throttle'])
+        reverse = -ctrl.params['v_reverse']
+        assert commands[0] == -0.18 and commands[1] == 0.0
+        assert commands.count(reverse) >= 4
+        assert commands[commands.index(reverse) + commands.count(reverse)] == 0.0
+        assert o['latched_sign'] == next_sign[0]['class_name']
+        for i in range(3):
+            o = ctrl.step(road_str, next_sign, 0.10, 14.6 + i * 0.1)
+            if o['mode'] != 'POST_TURN_REVERSE':
+                break
+        assert o['mode'] != 'POST_TURN_REVERSE' and o['throttle'] > 0.0
 
     # 13. Bam vach VANG giua duong (YELLOW_FOLLOW) + Mat line vang chot mieng hem + Bat truc hem som!
     import cv2  # noqa: E402
     ctrl.reset()
-    ctrl.update_params({'left_turn_delay_s': 1.50, 'alley_offset_s': 0.15, 'turn_duration_s': 1.0, 'alley_align_frac': 0.60})
+    ctrl.update_params({'left_turn_delay_s': 1.50, 'alley_offset_s': 0.15, 'turn_duration_s': 1.0, 'turn_min_s': 0.60, 'alley_align_frac': 0.60})
     road_wide = np.full((64, 128), 4.0, dtype=np.float32)
     # 13a. Tao anh duong den voi vach vang dut lech sang PHAI (x=195) -> xe PHAI bam YELLOW_FOLLOW va danh lai PHAI (>0)!
     img_yel_r = np.full((240, 320, 3), (18, 18, 18), dtype=np.uint8)
@@ -296,7 +304,8 @@ def test_fsm_see_sense_decide():
     # 13c. Trong luc dang TURN_LEFT (>= 60% cua 1.0s = 0.6s), BEV thay hem thang giua -> thoat som bam giua hem!
     for k in range(8):
         o = ctrl.step(road_str, [], 0.10, 16.1 + k * 0.10, ran_yolo=True, frame_bgr=img_no_yel)
-    assert o['mode'] == 'LANE_FOLLOW', 'Closed-loop alley align should exit turn cleanly into narrow alley: %s' % o['mode']
+    assert o['mode'] == 'POST_TURN_REVERSE'
+    assert ctrl.turn_elapsed_s < 1.0
 
     # 14. Tach bien bang LINE TRANG lien net (Polar Raycast) cat sach 2 dao xanh soc den ma GIU NGUYEN crosswalk!
     ctrl.reset()
@@ -444,6 +453,61 @@ def test_fsm_see_sense_decide():
     print('[OK] test_fsm_see_sense_decide')
 
 
+def test_yellow_outer_lane_and_high_camera():
+    import cv2
+
+    cfg = load_config(os.path.join(ROOT, 'configs', 'hardware.yaml'),
+                      [os.path.join(ROOT, 'configs', 'smart_city_see.yaml')])
+    ctrl = SmartCityController(
+        roi_top=cfg.get('lane.roi_top'), road_roi_top=cfg.get('lane.road_roi_top'),
+        warp_src=cfg.get('lane.warp_src'), warp_margin=cfg.get('lane.warp_dst_margin'),
+    )
+    assert ctrl.model_roi_y0 == 82 and ctrl.roi_y0 == 115
+    assert ctrl._road_seg_valid[0].sum() == 0 and ctrl._road_seg_valid[-1].all()
+    road = np.full((64, 128), 4.0, dtype=np.float32)
+    image = np.full((240, 320, 3), 45, dtype=np.uint8)
+    # Vach vang dut mo nhu camera that.
+    for y in range(137, 210, 22):
+        cv2.rectangle(image, (156, y), (164, y + 12), (78, 104, 114), -1)
+    o = ctrl.step(road, [], 0.1, 0.1, frame_bgr=image)
+    assert o['mode'] == 'YELLOW_FOLLOW' and o['steer'] > 0.08, o
+    detected = ctrl._process_bev_markings(ctrl.debug_road_bev, image)['y_path']
+    center_by_y = dict((y, x) for x, y in detected)
+    # Tat ca diem lai o ben phai vach vang va van trong mask mat duong.
+    assert len(ctrl.debug_bev_pts) >= 3
+    for x, y in ctrl.debug_bev_pts:
+        assert x > center_by_y[y] + 1.0
+        assert ctrl.debug_road_bev[int(round(y / ctrl._bev_sy)), int(round(x / ctrl._bev_sx))]
+
+    # Khi mat vai vach dut, xe giu nua duong phai trong khi cho phat hien lai.
+    blank = np.full_like(image, 45)
+    for i in range(1, 4):
+        o = ctrl.step(road, [], 0.1, 0.1 + i * 0.1, frame_bgr=blank)
+        assert o['mode'] == 'YELLOW_FOLLOW' and o['steer'] > 0.0
+    for i in range(4, 7):
+        o = ctrl.step(road, [], 0.1, 0.1 + i * 0.1, frame_bgr=blank)
+    assert o['mode'] == 'LANE_FOLLOW'
+
+    # Doi ROI se cap nhat warp tuong ung. Do vat vang phia tren khong duoc tinh la vach.
+    old_warp = ctrl.M_bev.copy()
+    ctrl.set_road_roi_top(0.52)
+    assert ctrl.roi_y0 == 125 and ctrl.model_roi_y0 == 82
+    assert not np.allclose(ctrl.M_bev, old_warp)
+    sky = blank.copy()
+    cv2.rectangle(sky, (150, 65), (170, 116), (0, 220, 240), -1)
+    o = ctrl.step(road, [], 0.1, 1.0, frame_bgr=sky)
+    assert not ctrl.yellow_active and ctrl.debug_yellow_bev.sum() == 0
+    orange = blank.copy()
+    cv2.line(orange, (155, 225), (155, 145), (75, 95, 140), 5)
+    ctrl.step(road, [], 0.1, 1.05, frame_bgr=orange)
+    assert not ctrl.yellow_active, 'Orange border must not be used as a yellow divider'
+
+    red = [{'class_name': 'tl_red', 'h': 20.0, 'cx': 250.0, 'cy': 22.0}]
+    o = ctrl.step(road, red, 0.1, 1.1, frame_bgr=sky)
+    assert o['mode'] == 'WAIT_RED' and o['throttle'] == 0.0
+    print('[OK] test_yellow_outer_lane_and_high_camera')
+
+
 def test_engine_synthetic_and_log():
     tmp = tempfile.mkdtemp(prefix='sc_repo_test_')
     try:
@@ -456,12 +520,25 @@ def test_engine_synthetic_and_log():
             log_dir=tmp,
             n_frames=6,
         )
+        assert eng.lane_model.roi_y0 == 82 and eng.ctrl.roi_y0 == 115
+        eng.set_param('road_roi_top', 0.52)
+        assert eng.ctrl.roi_y0 == 125 and eng.lane_model.roi_y0 == 82
+        tuned = os.path.join(tmp, 'smart_city_tuned.yaml')
+        eng.save_tuned_config(tuned)
+        cfg = load_config(os.path.join(ROOT, 'configs', 'hardware.yaml'),
+                          [os.path.join(ROOT, 'configs', 'smart_city_see.yaml'), tuned])
+        assert cfg.get('lane.road_roi_top') == 0.52
+        assert np.isclose(cfg.get('lane.warp_src')[2][1], 0.60)
         eng.open_camera()
         eng.arm()
         log_path = eng.logger.path
         for _ in range(5):
             info = eng.step_once()
             assert info is not None
+        eng.ctrl._start_turn(1, 'sign_turn_right', 0.0, eng.ctrl.debug_open, None)
+        eng.ctrl.turn_elapsed_s = eng.ctrl.params['turn_duration_s']
+        info = eng.step_once()
+        assert info['ctrl']['mode'] == 'POST_TURN_REVERSE'
         vis = eng.render_preview_bgr()
         assert vis is not None and vis.shape[1] == 640
         eng.close()
@@ -536,6 +613,7 @@ def main():
     test_arrow_verifier()
     test_real_models()
     test_fsm_see_sense_decide()
+    test_yellow_outer_lane_and_high_camera()
     test_engine_synthetic_and_log()
     print('ALL SMART CITY TESTS PASSED!')
     return 0

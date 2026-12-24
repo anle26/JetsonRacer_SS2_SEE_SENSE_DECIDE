@@ -32,31 +32,27 @@ class SmartCityController(object):
     """Bo dieu khien hop nhat Smart City cho Jetson Nano."""
 
     def __init__(self, params=None, roi_top=DEFAULT_ROI_TOP,
-                 warp_src=DEFAULT_WARP_SRC, warp_margin=DEFAULT_WARP_MARGIN):
+                 warp_src=DEFAULT_WARP_SRC, warp_margin=DEFAULT_WARP_MARGIN,
+                 road_roi_top=None):
         self.params = self.default_params()
         if params:
             self.params.update(params)
 
-        self.roi_y0 = int(round(PROC_H * float(roi_top)))
-        M_bev = build_warp(PROC_W, PROC_H, warp_src, float(warp_margin))
-        self.M_bev = M_bev
-        roi_h = float(PROC_H - self.roi_y0)
-        S_seg = np.array(
-            [[float(PROC_W) / float(SEG_W), 0.0, 0.0],
-             [0.0, roi_h / float(SEG_H), float(self.roi_y0)],
-             [0.0, 0.0, 1.0]],
-            dtype=np.float64,
-        )
-        self.M_seg = M_bev.dot(S_seg)
+        self.model_roi_y0 = int(round(PROC_H * float(roi_top)))
+        self.road_roi_top = float(np.clip(
+            roi_top if road_roi_top is None else road_roi_top, float(roi_top), 0.68,
+        ))
+        self.warp_src = [list(point) for point in warp_src]
+        for i in (2, 3):
+            if self.warp_src[i][1] < self.road_roi_top + 0.03:
+                self.warp_src[i][1] = self.road_roi_top + 0.08
+        self.warp_margin = float(warp_margin)
         self._k_yel_dil = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
         # Precompute ultra-fast 128x96 uint8 native BEV + Polar Raycast LUT (6x nhanh hon tren Jetson Nano 5W!)
         self._wb_w, self._wb_h = 128, 96
         self._bev_w, self._bev_h = self._wb_w, self._wb_h
         self._bev_sx = float(PROC_W) / float(self._bev_w)
         self._bev_sy = float(PROC_H) / float(self._bev_h)
-        s_sc = np.diag([self._wb_w / float(PROC_W), self._wb_h / float(PROC_H), 1.0])
-        self._M_bev_half = s_sc.dot(M_bev).dot(np.linalg.inv(s_sc))
-        self.M_seg_bev = s_sc.dot(self.M_seg)
         n_ang, n_r = 128, 120
         ox, oy = self._wb_w * 0.5, float(self._wb_h - 1)
         thetas = np.linspace(-math.pi, 0.0, n_ang, dtype=np.float32)
@@ -77,13 +73,7 @@ class SmartCityController(object):
         self._ego_k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
         self._trace_ys = np.arange(self._bev_h - 5, 6, -7, dtype=np.int32)
         self._trace_xs = np.arange(self._bev_w, dtype=np.float32)
-        self.bev_visible_sc = cv2.warpPerspective(
-            np.ones((SEG_H, SEG_W), dtype=np.uint8),
-            self.M_seg_bev, (self._bev_w, self._bev_h), flags=cv2.INTER_NEAREST,
-        ) > 0
-        self.bev_visible = cv2.resize(
-            self.bev_visible_sc.astype(np.uint8), (PROC_W, PROC_H), interpolation=cv2.INTER_NEAREST
-        ) > 0
+        self._rebuild_projection()
 
         self.sense = SenseObstacleFilter(
             stop_dist_m=float(self.params['lidar_stop_dist_m']),
@@ -94,6 +84,50 @@ class SmartCityController(object):
             safety_pause_s=1.0,
         )
         self.reset()
+
+    def _rebuild_projection(self):
+        # Input model giu dung ROI da train. Chi cat phan troi trong mask dieu huong.
+        self.roi_y0 = max(self.model_roi_y0, int(round(PROC_H * self.road_roi_top)))
+        self.M_bev = build_warp(PROC_W, PROC_H, self.warp_src, self.warp_margin)
+        model_roi_h = float(PROC_H - self.model_roi_y0)
+        seg_to_proc = np.array([
+            [float(PROC_W) / SEG_W, 0.0, 0.0],
+            [0.0, model_roi_h / SEG_H, float(self.model_roi_y0)],
+            [0.0, 0.0, 1.0],
+        ], dtype=np.float64)
+        self.M_seg = self.M_bev.dot(seg_to_proc)
+        scale = np.diag([1.0 / self._bev_sx, 1.0 / self._bev_sy, 1.0])
+        self._M_bev_half = scale.dot(self.M_bev).dot(np.linalg.inv(scale))
+        self.M_seg_bev = scale.dot(self.M_seg)
+        self._road_seg_valid = np.ones((SEG_H, SEG_W), dtype=np.uint8)
+        cut_rows = int(math.ceil((self.roi_y0 - self.model_roi_y0) * SEG_H / model_roi_h))
+        self._road_seg_valid[:cut_rows] = 0
+        self.bev_visible_sc = cv2.warpPerspective(
+            self._road_seg_valid, self.M_seg_bev, (self._bev_w, self._bev_h),
+            flags=cv2.INTER_NEAREST,
+        ) > 0
+        self.bev_visible = cv2.resize(
+            self.bev_visible_sc.astype(np.uint8), (PROC_W, PROC_H), interpolation=cv2.INTER_NEAREST,
+        ) > 0
+
+    def set_road_roi_top(self, value):
+        # Ha/ nang ROI va 2 diem xa cua homography cung nhau.
+        top = float(np.clip(value, self.model_roi_y0 / float(PROC_H), 0.68))
+        shift = top - self.road_roi_top
+        if abs(shift) < 1e-6:
+            return
+        self.road_roi_top = top
+        for i in (2, 3):
+            self.warp_src[i][1] = float(np.clip(self.warp_src[i][1] + shift, top + 0.02, 0.82))
+        self._rebuild_projection()
+        self._yellow_line_memory = []
+        self._yellow_hold_rem_s = 0.0
+        self.yellow_seen_rem_s = self.yellow_gap_t = 0.0
+        self.yellow_active = False
+        self._auto_corner_t = self._turn_align_t = 0.0
+        self._bev_mem_l = self._bev_mem_r = 0.0
+        self._peak_corner_l_rem = self._peak_corner_r_rem = self._peak_cw_rem = 0.0
+        self._peak_corner_l_y = self._peak_corner_r_y = self._peak_cw_y = 0.0
 
     @staticmethod
     def default_params():
@@ -122,12 +156,14 @@ class SmartCityController(object):
             'right_turn_delay_s': 1.00,
             'right_swing_out_s': 0.35,   # Mo cua trai nhe truoc khi be PHAI (co khoa mep BEV, 0 = tat)
             'right_swing_steer': 0.42,   # Do danh lai trai khi mo cua phai
-            'post_turn_reverse_s': 0.55, # Sau khi cua xong, neu chua thay bien -> lui thang quet bien (0 = tat)
+            'post_turn_reverse_s': 0.55, # Lui thang sau moi lan re trai/phai (0 = tat)
             'v_reverse': 0.24,           # Ga lui em tranh sut ap (tuong thich ca ESC 2 nhip phanh-lui)
-            'post_turn_scan_s': 0.25,    # Dung em sau khi lui de YOLO quet 2-3 frame ro net
+            'post_turn_scan_s': 0.35,    # Dung yen sau khi lui de YOLO quet bien
             'post_turn_align_s': 1.15,
             'bev_auto_turn_depth': 130.0,  # BEV tu doan cua khi phia truoc cut & khong co bien (0 = tat)
-            'yellow_follow': 1.0,          # 1.0 = bam thang theo vach vang dut giua vong ngoai sa ban chinh thuc
+            'yellow_follow': 1.0,          # Theo vach phan lan vang dut tren vong ngoai.
+            'yellow_lane_offset_px': 38.0, # Duong tam lan phai ben canh vach vang.
+            'yellow_hold_s': 0.45,        # Giu lan qua khoang dut/mat vang ngan.
             'yellow_alley_trigger': 1.0,   # 1.0 = mat line vang + BEV mo hem -> chot dung mieng hem de re vao
             'white_border_cut': 1.0,       # 1.0 = tach bien bang line TRANG lien net + vien DO (cat sach dao xanh soc den!)
             'white_corner_trigger_y': 172.0,  # Nguong y (0..240 BEV) khi vach ngang goc trang tien sat banh truoc -> chot diem re!
@@ -184,12 +220,15 @@ class SmartCityController(object):
         self.swing_sign = None
         self.swing_elapsed_s = 0.0
         self.swing_target_s = 0.0
-        self.reverse_elapsed_s = 0.0
+        self.reverse_phase = 0
+        self.reverse_phase_started_t = 0.0
         self.reverse_target_s = 0.0
         self._turn_align_t = 0.0
         self.yellow_seen_rem_s = 0.0
         self.yellow_gap_t = 0.0
         self.yellow_active = False
+        self._yellow_line_memory = []
+        self._yellow_hold_rem_s = 0.0
         self.corner_l_y = None
         self.corner_r_y = None
         self.crosswalk_y = None
@@ -399,7 +438,19 @@ class SmartCityController(object):
             white_no_cw, cw_only = self._remove_crosswalk_bars_fast(white_ridge)
             comb[ry0:, :] |= white_no_cw | (is_red.astype(np.uint8) << 1) | (cw_only << 2)
         if do_yellow:
-            comb[ry0:, :] |= (is_yellow.astype(np.uint8) << 3)
+            # Tach mau truoc khi thu nho: vach dut mo/nho de bi hoa lan vao nen duong.
+            full_roi = frame_bgr[self.roi_y0:, :]
+            fb, fg, fr = cv2.split(full_roi)
+            gb_full = cv2.subtract(fg, fb)
+            rg_full = cv2.subtract(fr, fg)
+            y_mask = ((cv2.subtract(fr, fb) >= 18) & (gb_full >= 16)
+                      & (fr >= 75) & (fg >= 70)
+                      & (rg_full <= gb_full.astype(np.int16) + 8)
+                      & (cv2.subtract(fg, fr) <= 32))
+            full_yellow = np.zeros(frame_bgr.shape[:2], dtype=np.uint8)
+            full_yellow[self.roi_y0:, :] = y_mask.astype(np.uint8) * 255
+            yellow_small = cv2.resize(full_yellow, (bw, bh), interpolation=cv2.INTER_AREA) >= 50
+            comb[ry0:, :] |= (yellow_small[ry0:, :].astype(np.uint8) << 3)
 
         # 1 phep warpPerspective 128x96 DUY NHAT cho ca 4 lop (white, red, crosswalk, yellow)!
         comb_bev = cv2.warpPerspective(comb, self._M_bev_half, (bw, bh), flags=cv2.INTER_NEAREST)
@@ -456,8 +507,9 @@ class SmartCityController(object):
             y_bev = ((comb_bev >> 3) & 1).astype(np.uint8)
             ego_cur = out['ego']
             if ego_cur is not None:
-                allow = cv2.dilate(ego_cur, self._wb_k3, iterations=2)
-                y_bev = y_bev & allow
+                # Cho phep sai so nho cua mask duong tai vach dut, khong nhan bien o xa.
+                allow = cv2.dilate(ego_cur, self._wb_k3)
+                y_bev &= allow
             out['yellow_bev'] = y_bev
             # Nhan he so dien tich (6.25x) ve thang 320x240 de giu nguyen nguong y_tot/y_near!
             y_tot_sc = int(y_bev[6:94, :].sum())
@@ -471,7 +523,7 @@ class SmartCityController(object):
                     xs = np.nonzero(band)[1]
                     if len(xs) >= 2:
                         raw_pts.append((float(np.median(xs)) * sx, float(yb) * sy))
-                if len(raw_pts) >= 2:
+                if len(raw_pts) >= 2 and raw_pts[0][1] >= 160.0:
                     filt = [raw_pts[0]]
                     for pt in raw_pts[1:]:
                         if abs(pt[0] - filt[-1][0]) <= 70.0:
@@ -491,6 +543,62 @@ class SmartCityController(object):
                             yv -= 10.0
                         out['y_path'] = path
         return out
+
+    def _offset_yellow_path(self, line_path, ego_road):
+        """Tam lan cua minh: dich khoi vach vang, gioi han boi mep duong nhin thay."""
+        if ego_road is None:
+            return []
+        offset = float(self.params['yellow_lane_offset_px'])
+        if abs(offset) < 1e-6:
+            return list(line_path)
+        direction = 1 if offset > 0.0 else -1
+        bh, bw = ego_road.shape
+        sx, sy = self._bev_sx, self._bev_sy
+        path = []
+        for x, y in line_path:
+            row_id = int(np.clip(round(y / sy), 0, bh - 1))
+            row = ego_road[max(0, row_id - 1):min(bh, row_id + 2)].any(axis=0)
+            visible_road = np.flatnonzero(row)
+            if visible_road.size == 0:
+                continue
+            line_col = float(x) / sx
+            anchor = int(visible_road[np.argmin(np.abs(visible_road - line_col))])
+            if abs(anchor - line_col) * sx > 10.0:
+                continue
+            side = row[anchor:] if direction > 0 else row[:anchor + 1][::-1]
+            stops = np.flatnonzero(~side)
+            extent = int(stops[0]) - 1 if stops.size else len(side) - 1
+            edge_col = anchor + direction * extent
+            span = direction * (edge_col - line_col) * sx
+            if span < 5.0:
+                continue
+            # Khong cham vach hoac mep: chon toi da giua nua duong, khong vuot qua do lech da hieu chuan.
+            shift = min(abs(offset), 0.5 * span)
+            target = float(np.clip(x + direction * shift, min(anchor, edge_col) * sx, max(anchor, edge_col) * sx))
+            path.append((target, y))
+        return path
+
+    def _yellow_target_path(self, line_path, ego_road, dt):
+        if (self.fsm_state in ('TURN_LEFT', 'TURN_RIGHT', 'SWING_OUT_RIGHT', 'POST_TURN_REVERSE')
+                or self.params['yellow_follow'] < 0.5):
+            self._yellow_line_memory = []
+            self._yellow_hold_rem_s = 0.0
+            return []
+
+        if len(line_path) >= 2:
+            path = self._offset_yellow_path(line_path, ego_road)
+            if len(path) >= 2:
+                self._yellow_line_memory = list(line_path)
+                self._yellow_hold_rem_s = max(0.0, float(self.params['yellow_hold_s']))
+                return path
+
+        # Vach dut tam khu at: giu huong lan dang di trong thoi gian ngan,
+        # nhung van gioi han lai bang mask duong cua frame hien tai.
+        self._yellow_hold_rem_s = max(0.0, self._yellow_hold_rem_s - dt)
+        if self._yellow_hold_rem_s > 0.0:
+            return self._offset_yellow_path(self._yellow_line_memory, ego_road)
+        self._yellow_line_memory = []
+        return []
 
     def _start_turn_delay(self, turn_dir, sign_name, delay_s, sim_t, openings, lidar_state):
         """Chuyen sang pha DI THANG THEM `delay_s` giay sau khi da di qua bien, roi moi mo cua / be lai re."""
@@ -752,9 +860,9 @@ class SmartCityController(object):
                 cnt = Counter(v for v in self.sign_votes if v is not None)
                 if cnt:
                     winner, hits = cnt.most_common(1)[0]
-                    if hits >= min_hits:
+                    if hits >= min_hits and primary is not None and primary['class_name'] == winner:
                         self.latched_sign = winner
-                        self.latched_max_h = primary['h'] if (primary and primary['class_name'] == winner) else latch_h
+                        self.latched_max_h = primary['h']
                         self.latched_missing_t = 0.0
                         self.latched_seen_t = 0.0
                         self._log(sim_t, 'Lui quet BAT DUOC bien: %s (h=%.0fpx)!' % (winner, self.latched_max_h))
@@ -973,7 +1081,7 @@ class SmartCityController(object):
         dt = max(1e-3, min(0.2, float(dt)))
         if road_logits is not None:
             road_bev = cv2.warpPerspective(
-                (road_logits > 0.0).astype(np.uint8), self.M_seg_bev,
+                ((road_logits > 0.0).astype(np.uint8) & self._road_seg_valid), self.M_seg_bev,
                 (self._bev_w, self._bev_h), flags=cv2.INTER_NEAREST,
             )
             ego_road = self._extract_ego_road(road_bev)
@@ -1017,6 +1125,7 @@ class SmartCityController(object):
         openings = self._measure_bev_openings(ego_road)
         self.debug_open = openings
 
+        y_path = self._yellow_target_path(y_path, ego_road, dt)
         self.yellow_active = (len(y_path) >= 2)
         if y_tot >= 45:
             self.yellow_seen_rem_s = 2.2
@@ -1194,9 +1303,10 @@ class SmartCityController(object):
             self.turn_elapsed_s += dt
             t_max = float(self.params['turn_duration_s'])
             align_frac = float(self.params.get('alley_align_frac', 0.62))
+            align_start_s = max(t_max * align_frac, float(self.params['turn_min_s']))
             alley_aligned = False
             if (align_frac < 0.99
-                    and self.turn_elapsed_s >= t_max * align_frac
+                    and self.turn_elapsed_s >= align_start_s
                     and ego_road is not None
                     and openings['fwd'] >= 0.58
                     and openings['fwd_depth'] >= 155.0):
@@ -1214,12 +1324,12 @@ class SmartCityController(object):
                 self.turn_dir = 0
                 self._prev_steer = 0.0
                 rev_s = float(self.params.get('post_turn_reverse_s', 0.55))
-                if self.latched_sign is None and rev_s > 0.02 and not alley_aligned:
-                    # Chua thay bien nao sau khi cua -> tu dong LUI THANG ngan de mo rong tam nhin & quet bien!
-                    self._log(sim_t, 'Hoan tat %s -> chua thay bien, tu dong LUI %.2fs quet bien!' % (
+                if rev_s > 0.02:
+                    self._log(sim_t, 'Hoan tat %s -> LUI %.2fs va dung quet bien' % (
                         self.fsm_state, rev_s))
                     self.fsm_state = 'POST_TURN_REVERSE'
-                    self.reverse_elapsed_s = 0.0
+                    self.reverse_phase = 0
+                    self.reverse_phase_started_t = sim_t
                     self.reverse_target_s = rev_s
                     self.sign_votes.clear()
                 else:
@@ -1248,49 +1358,36 @@ class SmartCityController(object):
                     'openings': openings, 'sense_event': sev,
                 }
 
-        # ---- PHA LUI THANG QUET BIEN SAU KHI CUA GAT (POST_TURN_REVERSE) ----
-        # Chuoi 4 nhip chuan cho ca ESC 1 nhip lan ESC 2 nhip (Phanh -> Neutral -> Lui -> Dung quet):
-        #   0.00..0.14s : phanh nhe (-0.18) de dung da tien & kich ESC 2 nhip
-        #   0.14..0.28s : neutral (0.0) de nha phanh -> san sang lui, tranh giat dong 5V
-        #   0.28..0.28+rev_s : lui thang (steer=0, ga=-v_reverse) keo camera lui lai 15-30cm
-        #   sau do +scan_s   : dung em (ga=0) cho YOLO quet 2-3 frame sac net
-        # Neu BAT DUOC bien giua chung (sau pha phanh/neutral) -> thoat som chay tien ngay!
+        # Bao dam ESC nhan du cac pha phanh, ga 0, lui thang va dung quet bien.
         if self.fsm_state == 'POST_TURN_REVERSE':
-            self.reverse_elapsed_s += dt
-            t_brake = 0.14
-            t_neut = 0.28
-            t_rev_end = t_neut + self.reverse_target_s
-            t_total = t_rev_end + float(self.params.get('post_turn_scan_s', 0.25))
-            found_sign_early = (self.latched_sign is not None and self.reverse_elapsed_s >= t_neut)
-            if self.reverse_elapsed_s >= t_total or found_sign_early:
-                if found_sign_early:
-                    self._log(sim_t, 'Thay %s khi lui -> dung lui, chay tien thuc thi!' % self.latched_sign)
-                else:
-                    self._log(sim_t, 'Hoan tat lui quet bien -> chay tien bam lan')
+            phases = (
+                (0.14, -0.18),
+                (0.14, 0.0),
+                (self.reverse_target_s, -abs(float(self.params['v_reverse']))),
+                (float(self.params['post_turn_scan_s']), 0.0),
+            )
+            duration, _ = phases[self.reverse_phase]
+            if sim_t - self.reverse_phase_started_t >= duration:
+                self.reverse_phase += 1
+                self.reverse_phase_started_t = sim_t
+            rev_thr = 0.0
+            if self.reverse_phase == len(phases):
+                self._log(sim_t, 'Hoan tat lui quet bien -> chay tien bam lan')
                 self.fsm_state = 'LANE_FOLLOW'
-                self._prev_steer = 0.0
-                self._throttle = 0.0
                 self.post_turn_align_rem_s = float(self.params.get('post_turn_align_s', 1.15))
                 self.turn_cooldown_s = 0.0 if self.latched_sign is not None else 0.45
                 if self.latched_sign is None:
                     self.sign_votes.clear()
             else:
-                if self.reverse_elapsed_s < t_brake:
-                    rev_thr = -0.18
-                elif self.reverse_elapsed_s < t_neut:
-                    rev_thr = 0.0
-                elif self.reverse_elapsed_s < t_rev_end:
-                    rev_thr = -abs(float(self.params.get('v_reverse', 0.24)))
-                else:
-                    rev_thr = 0.0
-                self._prev_steer = 0.0
-                self._throttle = rev_thr
-                self.debug_bev_pts, self.debug_target = [], None
-                return {
-                    'found': ego_road is not None, 'cte': 0.0, 'steer': 0.0, 'throttle': rev_thr,
-                    'mode': 'POST_TURN_REVERSE', 'latched_sign': self.latched_sign,
-                    'openings': openings, 'sense_event': '',
-                }
+                rev_thr = phases[self.reverse_phase][1]
+            self._prev_steer = 0.0
+            self._throttle = rev_thr
+            self.debug_bev_pts, self.debug_target = [], None
+            return {
+                'found': ego_road is not None, 'cte': 0.0, 'steer': 0.0, 'throttle': rev_thr,
+                'mode': 'POST_TURN_REVERSE', 'latched_sign': self.latched_sign,
+                'openings': openings, 'sense_event': '',
+            }
 
         if ego_road is None:
             if self.post_turn_align_rem_s > 0.0 and self.last_turn_dir != 0:

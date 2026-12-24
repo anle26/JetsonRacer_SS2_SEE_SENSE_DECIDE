@@ -325,8 +325,18 @@ def test_auto_scan_cadence_with_slow_radar_and_scan_loss():
             assert commands_during_render.wait(2.0), 'Radar chan nhan scan hoac lenh lai'
             assert panel.control_state == 'AUTO' and driver.throttle > 0.0
 
+            # Mot khoang dut scan 570ms khong dung xe; scan moi tu dong tiep tuc dieu huong.
+            throttle_before_gap = driver.throttle
             scan_pause.set()
-            assert stopped.wait(1.0), 'Khong cat ga khi mat scan'
+            time.sleep(0.57)
+            assert panel.control_state == 'AUTO' and not stopped.is_set()
+            assert driver.throttle == throttle_before_gap
+            commands_during_render.clear()
+            scan_pause.clear()
+            assert commands_during_render.wait(0.5), 'Xe khong nhan lai lenh tu scan moi'
+
+            scan_pause.set()
+            assert stopped.wait(1.2), 'Khong cat ga khi mat scan keo dai'
             assert panel.control_state == 'IDLE' and driver.throttle == 0.0
             scan_pause.clear()
             time.sleep(0.16)
@@ -337,8 +347,8 @@ def test_auto_scan_cadence_with_slow_radar_and_scan_loss():
         with io.open(log_path, encoding='utf-8', newline='') as f:
             rows = list(csv.DictReader(f))
         assert len(rows) >= 3 and rows[-1]['mode'] == 'SCAN_TIMEOUT'
-        assert float(rows[-1]['scan_age_ms']) >= 350.0
-        assert all(0.0 <= float(row['scan_age_ms']) < 350.0 for row in rows[:-1])
+        assert float(rows[-1]['scan_age_ms']) >= panel.AUTO_SCAN_TIMEOUT_S * 1000.0
+        assert all(0.0 <= float(row['scan_age_ms']) < panel.AUTO_MAX_SCAN_AGE_S * 1000.0 for row in rows[:-1])
         assert all(float(row['throttle_sent']) > 0.0 for row in rows[:-1])
     print('[OK] test_auto_scan_cadence_with_slow_radar_and_scan_loss')
 
