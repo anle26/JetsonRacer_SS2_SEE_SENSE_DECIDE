@@ -13,16 +13,20 @@ from __future__ import print_function
 import ctypes
 import ctypes.util
 import gc
+import hashlib
+import json
 import os
 import subprocess
 import sys
 import threading
 import time
+import zipfile
 
 import numpy as np
 
 # Khoa GPU chung cho Model 1 (Lane) va Model 2 (SEE) tren 1 GPU cua Jetson Nano
 SHARED_TRT_GPU_LOCK = threading.Lock()
+DEFAULT_PREBUILT_ENGINE_ZIP = 'trt_engines_jp451.zip'
 
 _TRTEXEC_CANDIDATES = (
     '/usr/src/tensorrt/bin/trtexec',
@@ -49,6 +53,144 @@ def find_trtexec():
         if os.path.isfile(path) and os.access(path, os.X_OK):
             return path
     return None
+
+
+def _sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as fh:
+        while True:
+            chunk = fh.read(1 << 16)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def find_prebuilt_engine_archive(engine_path, archive_path=None):
+    """Tim file zip chua TensorRT .engine build san (JetPack 4.5.1)."""
+    cands = []
+    if archive_path:
+        cands.append(archive_path)
+    eng_dir = os.path.dirname(os.path.abspath(engine_path))
+    if eng_dir:
+        cands.append(os.path.join(eng_dir, DEFAULT_PREBUILT_ENGINE_ZIP))
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    cands.append(os.path.join(repo_root, 'models', DEFAULT_PREBUILT_ENGINE_ZIP))
+    for p in cands:
+        if p and os.path.isfile(p) and os.path.getsize(p) > 0:
+            return p
+    return None
+
+
+def extract_prebuilt_trt_engine(engine_path, onnx_path=None, archive_path=None):
+    """Tu dong giai nen file .engine tu `models/trt_engines_jp451.zip` neu khop ONNX."""
+    zpath = find_prebuilt_engine_archive(engine_path, archive_path=archive_path)
+    if not zpath:
+        return False
+    target_name = os.path.basename(engine_path)
+    try:
+        with zipfile.ZipFile(zpath, 'r') as zf:
+            names = zf.namelist()
+            member = None
+            for nm in names:
+                if os.path.basename(nm) == target_name and not nm.endswith('/'):
+                    member = nm
+                    break
+            if member is None:
+                return False
+
+            manifest = None
+            for nm in names:
+                if os.path.basename(nm) == 'manifest.json':
+                    try:
+                        manifest = json.loads(zf.read(nm).decode('utf-8'))
+                    except Exception:
+                        manifest = None
+                    break
+
+            if manifest and onnx_path and os.path.isfile(onnx_path):
+                eng_meta = (manifest.get('engines') or {}).get(target_name) or {}
+                exp_sha = eng_meta.get('onnx_sha256')
+                if exp_sha:
+                    cur_sha = _sha256_file(onnx_path)
+                    if cur_sha != exp_sha:
+                        print('[TRT] Bo qua prebuilt %s trong %s vi ONNX da thay doi -> se build lai.'
+                              % (target_name, os.path.basename(zpath)))
+                        sys.stdout.flush()
+                        return False
+
+            out_dir = os.path.dirname(os.path.abspath(engine_path))
+            if out_dir and not os.path.isdir(out_dir):
+                os.makedirs(out_dir)
+            tmp_path = engine_path + '.tmp'
+            with zf.open(member, 'r') as src, open(tmp_path, 'wb') as dst:
+                while True:
+                    buf = src.read(1 << 16)
+                    if not buf:
+                        break
+                    dst.write(buf)
+            if os.path.getsize(tmp_path) <= 0:
+                os.remove(tmp_path)
+                return False
+            os.replace(tmp_path, engine_path)
+            kb = os.path.getsize(engine_path) / 1024.0
+            print('[TRT] Da giai nen prebuilt %s (%.1f KB) tu %s — KHONG can cho build!'
+                  % (engine_path, kb, os.path.basename(zpath)))
+            sys.stdout.flush()
+            return True
+    except Exception as exc:
+        print('[TRT] Khong giai nen duoc prebuilt tu %s (%s).' % (zpath, exc))
+        sys.stdout.flush()
+        return False
+
+
+def pack_prebuilt_trt_engines(engine_paths, archive_path, onnx_map=None):
+    """Dong goi cac file .engine da build tren Jetson Nano + manifest.json vao 1 file .zip de dua len Git."""
+    onnx_map = onnx_map or {}
+    trt_ver = ''
+    try:
+        import tensorrt as trt
+        trt_ver = str(getattr(trt, '__version__', ''))
+    except Exception:
+        pass
+
+    manifest = {
+        'format': 'jetson_nano_trt_prebuilt_v1',
+        'created_at': time.strftime('%Y-%m-%d %H:%M:%S'),
+        'tensorrt_version': trt_ver,
+        'engines': {},
+    }
+    packed = []
+    out_dir = os.path.dirname(os.path.abspath(archive_path))
+    if out_dir and not os.path.isdir(out_dir):
+        os.makedirs(out_dir)
+    tmp_zip = archive_path + '.tmp'
+    try:
+        with zipfile.ZipFile(tmp_zip, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+            for ep in engine_paths:
+                if not (ep and os.path.isfile(ep) and os.path.getsize(ep) > 0):
+                    continue
+                bn = os.path.basename(ep)
+                zf.write(ep, arcname=bn)
+                op = onnx_map.get(ep) or onnx_map.get(bn) or (os.path.splitext(ep)[0] + '.onnx')
+                meta = {'size_bytes': int(os.path.getsize(ep))}
+                if op and os.path.isfile(op):
+                    meta['onnx_name'] = os.path.basename(op)
+                    meta['onnx_sha256'] = _sha256_file(op)
+                manifest['engines'][bn] = meta
+                packed.append(bn)
+            if not packed:
+                raise IOError('Khong tim thay file .engine nao de dong goi!')
+            zf.writestr('manifest.json', json.dumps(manifest, indent=2, sort_keys=True) + '\n')
+        os.replace(tmp_zip, archive_path)
+    except BaseException:
+        try:
+            if os.path.isfile(tmp_zip):
+                os.remove(tmp_zip)
+        except Exception:
+            pass
+        raise
+    return packed, int(os.path.getsize(archive_path))
 
 
 def auto_build_trt_engine(onnx_path, engine_path, workspace_mb=256):
@@ -368,8 +510,9 @@ class TensorRTEngine(object):
 
         onnx_sibling = onnx_path or (os.path.splitext(engine_path)[0] + '.onnx')
         if not os.path.isfile(engine_path):
-            if not auto_build_trt_engine(onnx_sibling, engine_path):
-                raise IOError('Khong thay engine %s va khong build duoc tu %s' % (engine_path, onnx_sibling))
+            if not extract_prebuilt_trt_engine(engine_path, onnx_path=onnx_sibling):
+                if not auto_build_trt_engine(onnx_sibling, engine_path):
+                    raise IOError('Khong thay engine %s va khong build duoc tu %s' % (engine_path, onnx_sibling))
 
         self._cuda = cuda
         self._cudrv = cudrv

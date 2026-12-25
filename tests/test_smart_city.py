@@ -607,10 +607,67 @@ def test_road_barrier_guard():
     print('[OK] test_road_barrier_guard')
 
 
+def test_prebuilt_engine_zip_pack_and_extract():
+    import shutil  # noqa: E402
+    import tempfile  # noqa: E402
+    import zipfile  # noqa: E402
+    from smart_city.trt_runtime import (  # noqa: E402
+        extract_prebuilt_trt_engine,
+        pack_prebuilt_trt_engines,
+    )
+
+    tmp = tempfile.mkdtemp(prefix='sc_trt_zip_')
+    try:
+        src_dir = os.path.join(tmp, 'src_models')
+        dst_dir = os.path.join(tmp, 'dst_models')
+        os.makedirs(src_dir)
+        os.makedirs(dst_dir)
+
+        onnx_a = os.path.join(src_dir, 'lane_road_only_fast.onnx')
+        eng_a = os.path.join(src_dir, 'lane_road_only_fast.engine')
+        with open(onnx_a, 'wb') as fh:
+            fh.write(b'ONNX_LANE_V1')
+        with open(eng_a, 'wb') as fh:
+            fh.write(b'TRT_ENGINE_LANE_V1_DATA')
+
+        zpath = os.path.join(dst_dir, 'trt_engines_jp451.zip')
+        packed, nbytes = pack_prebuilt_trt_engines([eng_a], zpath, onnx_map={eng_a: onnx_a})
+        assert packed == ['lane_road_only_fast.engine'] and nbytes > 0
+
+        # 1. ONNX giong nhau -> tu dong giai nen thanh cong
+        dst_onnx = os.path.join(dst_dir, 'lane_road_only_fast.onnx')
+        dst_eng = os.path.join(dst_dir, 'lane_road_only_fast.engine')
+        with open(dst_onnx, 'wb') as fh:
+            fh.write(b'ONNX_LANE_V1')
+        assert extract_prebuilt_trt_engine(dst_eng, onnx_path=dst_onnx) is True
+        with open(dst_eng, 'rb') as fh:
+            assert fh.read() == b'TRT_ENGINE_LANE_V1_DATA'
+
+        # 2. ONNX thay doi -> bo qua engine cu trong zip de build lai dung model moi
+        os.remove(dst_eng)
+        with open(dst_onnx, 'wb') as fh:
+            fh.write(b'ONNX_LANE_V2_NEW')
+        assert extract_prebuilt_trt_engine(dst_eng, onnx_path=dst_onnx) is False
+        assert not os.path.isfile(dst_eng)
+
+        # 3. File zip nen thu cong (khong co manifest.json) van giai nen duoc
+        zmanual = os.path.join(tmp, 'manual.zip')
+        with zipfile.ZipFile(zmanual, 'w') as zf:
+            zf.writestr('yolov5nu_see_416.engine', b'MANUAL_YOLO_ENG')
+        dst_yolo = os.path.join(dst_dir, 'yolov5nu_see_416.engine')
+        assert extract_prebuilt_trt_engine(dst_yolo, archive_path=zmanual) is True
+        with open(dst_yolo, 'rb') as fh:
+            assert fh.read() == b'MANUAL_YOLO_ENG'
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print('[OK] test_prebuilt_engine_zip_pack_and_extract')
+
+
 def main():
     test_preprocess_and_parking_spec()
     test_road_barrier_guard()
     test_arrow_verifier()
+    test_prebuilt_engine_zip_pack_and_extract()
     test_real_models()
     test_fsm_see_sense_decide()
     test_yellow_outer_lane_and_high_camera()

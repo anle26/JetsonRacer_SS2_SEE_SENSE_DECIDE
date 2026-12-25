@@ -2,9 +2,10 @@
 """Build & kiem tra TensorRT FP16 engine cho Smart City tren Jetson Nano (JetPack 4.5.1).
 
 Chay tren Jetson Nano sau khi `git pull`:
-    python3 tools/setup_jetson_models.py                  # Build ca Model 1 (Lane) + Model 2 (YOLOv5nu SEE)
+    python3 tools/setup_jetson_models.py                  # Tu giai nen tu models/trt_engines_jp451.zip (neu co) hoac build moi
+    python3 tools/setup_jetson_models.py --pack-zip       # Dong goi cac file .engine da build vao models/trt_engines_jp451.zip de push Git
     python3 tools/setup_jetson_models.py --model see_v8   # Build them model du phong YOLOv8n SEE
-    python3 tools/setup_jetson_models.py --force          # Ep build lai tat ca
+    python3 tools/setup_jetson_models.py --force          # Ep build lai tat ca (bo qua zip)
 
 Python 3.6 compatible.
 """
@@ -24,10 +25,13 @@ sys.path.insert(0, os.path.join(ROOT, 'src'))
 from smart_city.lane_model import LaneRoadModel  # noqa: E402
 from smart_city.see_model import SeeYoloModel  # noqa: E402
 from smart_city.trt_runtime import (  # noqa: E402
+    DEFAULT_PREBUILT_ENGINE_ZIP,
     _CudaDriverRuntime,
     _CudartRuntime,
     auto_build_trt_engine,
+    extract_prebuilt_trt_engine,
     find_trtexec,
+    pack_prebuilt_trt_engines,
 )
 
 MODELS = {
@@ -118,7 +122,35 @@ def main():
     ap.add_argument('--workspace', type=int, default=256)
     ap.add_argument('--force', action='store_true')
     ap.add_argument('--check-only', action='store_true')
+    ap.add_argument('--pack-zip', action='store_true',
+                    help='Dong goi cac file .engine hien co vao models/trt_engines_jp451.zip de dua len Git')
+    ap.add_argument('--zip-path', default=os.path.join('models', DEFAULT_PREBUILT_ENGINE_ZIP),
+                    help='Duong dan file zip prebuilt (mac dinh: models/trt_engines_jp451.zip)')
     args = ap.parse_args()
+
+    zip_abs = args.zip_path if os.path.isabs(args.zip_path) else os.path.join(ROOT, args.zip_path)
+    if args.pack_zip:
+        keys = ['lane', 'see_v5', 'see_v8'] if args.model == 'all' else [args.model]
+        eng_list = []
+        onnx_map = {}
+        for k in keys:
+            info = MODELS[k]
+            ep = os.path.join(ROOT, info['engine'])
+            op = os.path.join(ROOT, info['onnx'])
+            if os.path.isfile(ep) and os.path.getsize(ep) > 0:
+                eng_list.append(ep)
+                onnx_map[ep] = op
+            else:
+                print('  [BO QUA] Chua co %s' % info['engine'])
+        if not eng_list:
+            print('[LOI] Chua co file .engine nao trong models/. Hay build xong truoc khi --pack-zip!')
+            return 1
+        packed, nbytes = pack_prebuilt_trt_engines(eng_list, zip_abs, onnx_map=onnx_map)
+        print('[ OK ] Da dong goi %d engine (%s) -> %s (%.2f MB)' % (
+            len(packed), ', '.join(packed), args.zip_path, nbytes / (1024.0 * 1024.0)))
+        print('De dua len Git dung chung cho moi xe JetPack 4.5.1:')
+        print('  git add %s && git commit -m "Add prebuilt JetPack 4.5.1 TensorRT engines zip" && git push origin main' % args.zip_path)
+        return 0
 
     env_ok = check_env()
     trtexec = find_trtexec()
@@ -147,9 +179,11 @@ def main():
         op = os.path.join(ROOT, info['onnx'])
         ep = os.path.join(ROOT, info['engine'])
         if args.force or not (os.path.isfile(ep) and os.path.getsize(ep) > 0):
-            if not auto_build_trt_engine(op, ep, workspace_mb=args.workspace):
-                all_ok = False
-                continue
+            extracted = (not args.force) and extract_prebuilt_trt_engine(ep, onnx_path=op, archive_path=zip_abs)
+            if not extracted:
+                if not auto_build_trt_engine(op, ep, workspace_mb=args.workspace):
+                    all_ok = False
+                    continue
         else:
             print('  [BO QUA] %s da co san (dung --force de build lai).' % info['engine'])
         if env_ok:
