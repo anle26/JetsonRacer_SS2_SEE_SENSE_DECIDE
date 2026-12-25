@@ -12,6 +12,7 @@ from __future__ import print_function
 import csv
 import glob
 import io
+import math
 import os
 import signal
 import subprocess
@@ -31,7 +32,14 @@ from .lidar_io import (
     resample_frame,
     save_sense_config,
 )
-from .sense import LidarGapNavigator, reconstruct_sparse_scan
+from .sense import (
+    LidarGapNavigator,
+    _get_unit_rays,
+    detect_manhattan_u_pocket,
+    extract_manhattan_wall_segments,
+    project_manhattan_walls_to_scan,
+    reconstruct_sparse_scan,
+)
 from .sense_web_drive import KeyboardRampController, SenseKeyboardWebServer
 
 
@@ -157,8 +165,9 @@ class SenseLidarUI(object):
         self.nav = LidarGapNavigator(params=self.ncfg)
         self.nav.update_params({
             'max_range_m': float(self.lcfg.get('max_range_m', 4.0)),
-            'avoid_dist_m': float(self.lcfg.get('avoid_dist_m', 0.72)),
+            'avoid_dist_m': float(self.ncfg.get('avoid_dist_m', self.lcfg.get('avoid_dist_m', 0.78))),
         })
+        self._nav_log_seen = 0
 
         self.source = None
         self.writer = None
@@ -203,7 +212,7 @@ class SenseLidarUI(object):
         self._build_widgets()
 
     def _discover_onnx_policies(self):
-        opts = [('Disparity-FTG (Baseline - 0ms GPU)', '')]
+        opts = [('Hybrid v3 (FTG + Manhattan + Map + DWA)', '')]
         pattern = os.path.join(self.root_dir, 'models', 'sense_lidar_*.onnx')
         for p in sorted(glob.glob(pattern)):
             opts.append(('ONNX: %s' % os.path.basename(p), p))
@@ -281,6 +290,27 @@ class SenseLidarUI(object):
             description='Tu dung khi quay ve diem xuat phat (Odom / Scan-Match)',
         )
         self.chk_loop_stop.observe(self._on_loop_stop_change, names='value')
+        self.chk_manhattan = w.Checkbox(
+            value=float(self.nav.params.get('use_manhattan_lines', 1.0)) >= 0.5,
+            description='Noi tuong thang 0/90 (Manhattan) + chu U 3 mat',
+        )
+        self.chk_manhattan.observe(self._make_flag_cb('use_manhattan_lines'), names='value')
+        self.chk_temporal = w.Checkbox(
+            value=float(self.nav.params.get('use_temporal_map', 1.0)) >= 0.5,
+            description='Co dinh diem tuong Map 20s (PersistentMap)',
+        )
+        self.chk_temporal.observe(self._make_flag_cb('use_temporal_map'), names='value')
+        self.chk_centering = w.Checkbox(
+            value=(float(self.nav.params.get('use_corridor_centering', 1.0)) >= 0.5
+                   and float(self.nav.params.get('use_dwa_critic', 1.0)) >= 0.5),
+            description='Bam tam 2 tuong + DWA chong quet goc',
+        )
+        self.chk_centering.observe(self._on_centering_dwa_change, names='value')
+        self.chk_anchor = w.Checkbox(
+            value=float(self.nav.params.get('use_anchor_memory', 1.0)) >= 0.5,
+            description='Checkpoint nga ba + Lui bam vet + Tuong ao',
+        )
+        self.chk_anchor.observe(self._make_flag_cb('use_anchor_memory'), names='value')
 
         self.sliders = {}
         slider_widgets = []
@@ -297,7 +327,11 @@ class SenseLidarUI(object):
             slider_widgets.append(sl)
 
         panel_race = w.VBox(
-            [self.dd_source, self.dd_scan_mode, self.dd_drive, self.dd_policy, self.chk_run_bag, self.chk_loop_stop]
+            [
+                self.dd_source, self.dd_scan_mode, self.dd_drive, self.dd_policy,
+                self.chk_run_bag, self.chk_loop_stop,
+                self.chk_manhattan, self.chk_temporal, self.chk_centering, self.chk_anchor,
+            ]
             + slider_widgets
         )
 
@@ -498,6 +532,15 @@ class SenseLidarUI(object):
     def _on_loop_stop_change(self, change):
         self.nav.update_params({'stop_at_loop_end': 1.0 if change['new'] else 0.0})
 
+    def _make_flag_cb(self, key):
+        def _cb(change):
+            self.nav.update_params({key: 1.0 if change['new'] else 0.0})
+        return _cb
+
+    def _on_centering_dwa_change(self, change):
+        v = 1.0 if change['new'] else 0.0
+        self.nav.update_params({'use_corridor_centering': v, 'use_dwa_critic': v})
+
     def _on_tag_change(self, change):
         self.current_event = str(change['new'])
         self._log('Tag su kien -> %s' % self.current_event)
@@ -632,6 +675,7 @@ class SenseLidarUI(object):
             return
         with self._lock:
             self.nav.reset()
+            self._nav_log_seen = 0
             self.control_state = 'AUTO'
             self._start_t = time.monotonic()
             self._last_auto_scan_t = self._start_t
@@ -864,6 +908,11 @@ class SenseLidarUI(object):
                 target_deg = out['target_deg']
                 travel_m = out['travel_dist_m']
                 use_s, use_t = out['steer'], out['throttle']
+                ev_list = getattr(self.nav, 'event_log', None)
+                if ev_list and len(ev_list) > self._nav_log_seen:
+                    for ev in ev_list[self._nav_log_seen:]:
+                        self._log('[NAV] %s' % ev.get('msg', ''))
+                    self._nav_log_seen = len(ev_list)
             elif self.control_state == 'AUTO':
                 nav_mode = 'WAIT_FRESH_SCAN'
                 use_s, use_t = self._last_steer_cmd, self._last_thr_cmd
@@ -895,7 +944,23 @@ class SenseLidarUI(object):
                 last_vis = now
                 # Chi giu frame hien thi moi nhat de ve radar khong chan vong dieu khien.
                 if out is not None and self.nav.last_recon_r is not None and self.nav.last_recon_mask is not None:
-                    recon_snap = (self.nav.last_recon_r.copy(), self.nav.last_recon_mask.copy())
+                    ex_v, ey_v, eyaw_v = self.nav.est_pose
+                    cv_v, sv_v = math.cos(eyaw_v), math.sin(eyaw_v)
+                    vw_ego = []
+                    for vw in getattr(self.nav, 'virtual_walls', ()):
+                        dx0, dy0 = float(vw[0]) - ex_v, float(vw[1]) - ey_v
+                        dx1, dy1 = float(vw[2]) - ex_v, float(vw[3]) - ey_v
+                        vw_ego.append((
+                            dx0 * cv_v + dy0 * sv_v, -dx0 * sv_v + dy0 * cv_v,
+                            dx1 * cv_v + dy1 * sv_v, -dx1 * sv_v + dy1 * cv_v,
+                        ))
+                    recon_snap = (
+                        self.nav.last_recon_r.copy(),
+                        self.nav.last_recon_mask.copy(),
+                        list(getattr(self.nav, 'last_manhattan_segs', ())),
+                        list(getattr(self.nav, 'last_u_pocket_segs', ())),
+                        vw_ego,
+                    )
                 else:
                     recon_snap = None
                 self._radar_pending = (
@@ -921,10 +986,37 @@ class SenseLidarUI(object):
         hz = len(scan_dts) / sum(scan_dts) if scan_dts else 0.0
         writer = self.writer
         rec_n = writer.n_written if writer is not None else 0
+        man_segs = []
+        u_segs = []
+        vw_ego = []
         if recon_snap is not None:
-            recon_r, recon_m = recon_snap
+            recon_r, recon_m = recon_snap[0], recon_snap[1]
+            if len(recon_snap) >= 5:
+                man_segs, u_segs, vw_ego = recon_snap[2], recon_snap[3], recon_snap[4]
         elif r180 is not None and v180 is not None:
-            recon_r, recon_m = reconstruct_sparse_scan(r180, v180, max_range_m=float(scan_params[1]))
+            rmax_vis = float(scan_params[1])
+            recon_r, recon_m = reconstruct_sparse_scan(r180, v180, max_range_m=rmax_vis)
+            if float(self.nav.params.get('use_manhattan_lines', 1.0)) >= 0.5:
+                ang_deg, ux, uy = _get_unit_rays(len(recon_r))
+                phi_est, coh_est = self.nav.scan_matcher._estimate_wall_angle_mod90(recon_r, recon_m)
+                phi_m = float(phi_est) if (phi_est is not None and coh_est >= 0.45) else 0.0
+                h_segs, v_segs, phi_m = extract_manhattan_wall_segments(
+                    recon_r, recon_m, ang_deg, ux, uy, phi_m=phi_m, max_range_m=min(rmax_vis, 3.10)
+                )
+                man_segs = [
+                    (s['x0'], s['y0'], s['x1'], s['y1'], s['axis'])
+                    for s in (h_segs + v_segs)
+                ]
+                recon_r, recon_m = project_manhattan_walls_to_scan(
+                    recon_r, recon_m, h_segs, v_segs, ux, uy, max_range_m=rmax_vis
+                )
+                det_u = detect_manhattan_u_pocket(
+                    h_segs, v_segs, phi_m, recon_r, recon_m, ux, uy,
+                    max_depth_m=float(self.nav.params.get('deadend_lookahead_m', 2.55)),
+                    junction_bias=float(self.nav.params.get('junction_bias', 0.0)),
+                )
+                if det_u is not None:
+                    u_segs = list(det_u['u_segs'])
         else:
             recon_r, recon_m = None, None
         act_mode = getattr(self.source, 'active_scan_mode', '') if self.source is not None else ''
@@ -932,6 +1024,8 @@ class SenseLidarUI(object):
         pts_lbl = ('%s %dpts' % (mode_tag, pts)) if mode_tag else ('%d pts' % pts)
         n_pin = int((recon_m == 3).sum()) if recon_m is not None else 0
         pin_s = (' | pin=%d' % n_pin) if n_pin > 0 else ''
+        seg_s = (' | seg=%d' % len(man_segs)) if man_segs else ''
+        u_s = ' | U-CUT!' if u_segs else ''
         radar = render_radar_bgr(
             r360, v360, size=360, max_range_m=3.2,
             vehicle_len_m=float(self.vcfg.get('length_m', 0.25)),
@@ -940,11 +1034,12 @@ class SenseLidarUI(object):
             avoid_dist_m=float(self.nav.params['avoid_dist_m']),
             steer_cmd=use_s, throttle_cmd=use_t, target_angle_deg=target_deg,
             recon_canon=recon_r, recon_mask=recon_m,
+            manhattan_segs=man_segs, u_pocket_segs=u_segs, virtual_walls_ego=vw_ego,
             status_lines=[
                 'F=%.2fm L=%.2fm R=%.2fm B=%.2fm | %.1fHz (%s)%s' % (
                     st['min_front_m'], st['min_left_m'], st['min_right_m'], st['min_back_m'], hz, pts_lbl, pin_s),
-                '%s | S=%.1fm | REC=%s(%d) | lai=%+.2f ga=%+.2f' % (
-                    nav_mode, travel_m, 'ON' if self.recording else 'OFF', rec_n, use_s, use_t),
+                '%s | S=%.1fm%s%s | REC=%s(%d) | lai=%+.2f ga=%+.2f' % (
+                    nav_mode, travel_m, seg_s, u_s, 'ON' if self.recording else 'OFF', rec_n, use_s, use_t),
             ],
         )
         ok_jpg, buf = cv2.imencode('.jpg', radar, [int(cv2.IMWRITE_JPEG_QUALITY), 76])
@@ -962,10 +1057,10 @@ class SenseLidarUI(object):
         )
         self.status_html.value = (
             '<div style="padding:6px 10px;border-radius:6px;background:%s;color:#0f172a;font-size:12px;">'
-            '<b>SENSE [%s]</b> | %.1f Hz (%s%s) | gap max %.0f ms | bo qua %d scan | F=%.2fm L=%.2fm R=%.2fm | '
+            '<b>SENSE [%s]</b> | %.1f Hz (%s%s%s%s) | gap max %.0f ms | bo qua %d scan | F=%.2fm L=%.2fm R=%.2fm | '
             'Odom=%s (S=%.1fm) | lai=%+.2f ga=%+.2f'
             '</div>' % (
-                bg, nav_mode, hz, pts_lbl, pin_s, 1000.0 * max(scan_dts, default=0.0), self._scans_skipped,
+                bg, nav_mode, hz, pts_lbl, pin_s, seg_s, u_s, 1000.0 * max(scan_dts, default=0.0), self._scans_skipped,
                 st['min_front_m'], st['min_left_m'], st['min_right_m'],
                 'OK' if fr.odom_valid else 'NO', travel_m, use_s, use_t,
             )

@@ -250,10 +250,17 @@ def test_unified_two_tab_ui():
         widgets_mod=_FakeWidgetsMod,
     )
     try:
-        # 1. Kiem tra 2 Tab: Tab 0 = Bai 1 SEE, Tab 1 = Bai 2 SENSE
+        # 1. Kiem tra 2 Tab: Tab 0 = Bai 1 SEE, Tab 1 = Bai 2 SENSE + dong bo Hybrid v3 / Manhattan
         assert hub.tabs.selected_index == 0
         assert 'SEE' in hub.tabs.titles[0] and 'SENSE' in hub.tabs.titles[1]
         assert hub.sense_ui.shared_driver is hub.see_ui.engine.driver
+        assert hub.sense_ui.chk_manhattan.value is True
+        assert hub.sense_ui.nav.params['use_manhattan_lines'] == 1.0
+        assert abs(hub.sense_ui.nav.params['avoid_dist_m'] - 0.78) < 1e-6
+        hub.sense_ui.chk_manhattan.value = False
+        assert hub.sense_ui.nav.params['use_manhattan_lines'] == 0.0
+        hub.sense_ui.chk_manhattan.value = True
+        assert hub.sense_ui.nav.params['use_manhattan_lines'] == 1.0
 
         # 2. Gia lap dang ARM Tab 1 -> chuyen sang Tab 2 PHAI tu dong DISARM Tab 1!
         hub.see_ui.engine.arm()
@@ -610,16 +617,23 @@ def test_express_scan_capsule84_and_fallback():
     finally:
         src_fb.stop()
 
-    # 4. Kiem tra ve radar co lop tai tao (mask==2) va tuong co dinh PersistentMap (mask==3)
+    # 4. Kiem tra ve radar co lop tai tao (mask==2), PersistentMap (mask==3), doan tuong thang Manhattan, chu U & Tuong Ao
     r360 = np.full(360, 1.5, dtype=np.float32)
     v360 = np.ones(360, dtype=np.uint8)
     rc180 = np.full(180, 1.2, dtype=np.float32)
     rm180 = np.zeros(180, dtype=np.uint8)
     rm180[45:60] = 2
     rm180[120:135] = 3
-    img = render_radar_bgr(r360, v360, recon_canon=rc180, recon_mask=rm180)
+    img_base = render_radar_bgr(r360, v360, recon_canon=rc180, recon_mask=rm180)
+    img = render_radar_bgr(
+        r360, v360, recon_canon=rc180, recon_mask=rm180,
+        manhattan_segs=[(0.2, 0.35, 1.4, 0.35, 'H'), (0.2, -0.35, 1.4, -0.35, 'H')],
+        u_pocket_segs=[(1.4, -0.35, 1.4, 0.35)],
+        virtual_walls_ego=[(0.8, -0.35, 0.8, 0.35)],
+    )
     assert img.shape == (340, 340, 3)
-    print('[OK] test_express_scan_capsule84_and_fallback (Express 0x82 + 720-bin + fallback 0x20 + pinned radar)')
+    assert int(np.sum(np.any(img != img_base, axis=2))) > 80, 'Khong ve duoc doan Manhattan / chu U / Tuong Ao len radar'
+    print('[OK] test_express_scan_capsule84_and_fallback (Express 0x82 + 720-bin + fallback 0x20 + Manhattan/U-pocket radar)')
 
 
 def test_keyboard_wasd_ramp_and_web_server():

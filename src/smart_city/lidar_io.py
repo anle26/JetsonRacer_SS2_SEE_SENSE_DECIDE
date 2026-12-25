@@ -345,7 +345,8 @@ def render_radar_bgr(ranges_canon, valid_canon, size=340, max_range_m=2.4,
                      vehicle_len_m=0.25, vehicle_wid_m=0.16,
                      stop_dist_m=0.24, avoid_dist_m=0.72,
                      steer_cmd=0.0, throttle_cmd=0.0, target_angle_deg=None,
-                     status_lines=None, recon_canon=None, recon_mask=None):
+                     status_lines=None, recon_canon=None, recon_mask=None,
+                     manhattan_segs=None, u_pocket_segs=None, virtual_walls_ego=None):
     import cv2
 
     img = np.full((size, size, 3), (18, 22, 30), dtype=np.uint8)
@@ -414,6 +415,42 @@ def render_radar_bgr(ranges_canon, valid_canon, size=340, max_range_m=2.4,
                 (0, 200, 255) if d <= avoid_dist_m else (80, 235, 120)
             )
             cv2.circle(img, (px, py), 2, col, -1)
+
+    # Ve cac doan tuong thang 0/90 deg Manhattan da noi (xanh la ma #a3e635) de chong duong di fake
+    if manhattan_segs:
+        for seg in manhattan_segs:
+            if len(seg) < 4:
+                continue
+            x0, y0, x1, y1 = float(seg[0]), float(seg[1]), float(seg[2]), float(seg[3])
+            if max(abs(x0), abs(y0), abs(x1), abs(y1)) > 20.0:
+                continue
+            p0 = (int(round(cx - y0 * ppm)), int(round(cy - x0 * ppm)))
+            p1 = (int(round(cx - y1 * ppm)), int(round(cy - x1 * ppm)))
+            cv2.line(img, p0, p1, (53, 230, 163), 2, cv2.LINE_AA)
+
+    # Ve 3 vach tuong cua ngo cut chu U kin phia truoc (do hong #f43f5e)
+    if u_pocket_segs:
+        for seg in u_pocket_segs:
+            if len(seg) < 4:
+                continue
+            x0, y0, x1, y1 = float(seg[0]), float(seg[1]), float(seg[2]), float(seg[3])
+            if max(abs(x0), abs(y0), abs(x1), abs(y1)) > 20.0:
+                continue
+            p0 = (int(round(cx - y0 * ppm)), int(round(cy - x0 * ppm)))
+            p1 = (int(round(cx - y1 * ppm)), int(round(cy - x1 * ppm)))
+            cv2.line(img, p0, p1, (94, 63, 244), 3, cv2.LINE_AA)
+
+    # Ve Tuong Ao da cam khoa ngo cut (tim magenta #e879f9)
+    if virtual_walls_ego:
+        for seg in virtual_walls_ego:
+            if len(seg) < 4:
+                continue
+            x0, y0, x1, y1 = float(seg[0]), float(seg[1]), float(seg[2]), float(seg[3])
+            if max(abs(x0), abs(y0), abs(x1), abs(y1)) > 20.0:
+                continue
+            p0 = (int(round(cx - y0 * ppm)), int(round(cy - x0 * ppm)))
+            p1 = (int(round(cx - y1 * ppm)), int(round(cy - x1 * ppm)))
+            cv2.line(img, p0, p1, (249, 121, 232), 3, cv2.LINE_AA)
 
     hw = max(4, int(round(vehicle_wid_m * 0.5 * ppm)))
     hl = max(6, int(round(vehicle_len_m * 0.5 * ppm)))
