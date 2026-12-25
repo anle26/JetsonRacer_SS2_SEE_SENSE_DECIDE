@@ -381,36 +381,30 @@ def render_radar_bgr(ranges_canon, valid_canon, size=340, max_range_m=2.4,
 
     # Lop tai tao goc liec (mask==2, vang cam) & lop tuong co dinh PersistentOccupancyMap (mask==3, xanh duong)
     if recon_canon is not None and recon_mask is not None:
-        nr = len(recon_canon)
-        ang_r = canonical_angles_rad(nr)
-        for i in range(nr):
-            mk = int(recon_mask[i])
-            if mk < 2:
-                continue
-            d = float(recon_canon[i])
-            if d <= 0.05 or d > max_range_m:
-                continue
-            a = float(ang_r[i])
-            px = int(round(cx - d * math.sin(a) * ppm))
-            py = int(round(cy - d * math.cos(a) * ppm))
-            if 0 <= px < size and 0 <= py < size:
-                if mk == 3:
-                    cv2.circle(img, (px, py), 2, (248, 189, 56), -1)
-                else:
-                    cv2.circle(img, (px, py), 2, (11, 158, 245), -1)
+        r_arr = np.asarray(recon_canon, dtype=np.float32)
+        m_arr = np.asarray(recon_mask, dtype=np.uint8)
+        sel = (m_arr >= 2) & (r_arr > 0.05) & (r_arr <= max_range_m)
+        if np.any(sel):
+            ang_r = canonical_angles_rad(len(r_arr))[sel]
+            ds = r_arr[sel]
+            ms = m_arr[sel]
+            pxs = np.rint(cx - ds * np.sin(ang_r) * ppm).astype(np.int32)
+            pys = np.rint(cy - ds * np.cos(ang_r) * ppm).astype(np.int32)
+            inb = (pxs >= 0) & (pxs < size) & (pys >= 0) & (pys < size)
+            for px, py, mk in zip(pxs[inb].tolist(), pys[inb].tolist(), ms[inb].tolist()):
+                col_r = (248, 189, 56) if mk == 3 else (11, 158, 245)
+                cv2.circle(img, (px, py), 2, col_r, -1)
 
-    n = len(ranges_canon)
-    ang_rad = canonical_angles_rad(n)
-    for i in range(n):
-        if valid_canon[i] == 0:
-            continue
-        d = float(ranges_canon[i])
-        if d > max_range_m:
-            continue
-        a = float(ang_rad[i])
-        px = int(round(cx - d * math.sin(a) * ppm))
-        py = int(round(cy - d * math.cos(a) * ppm))
-        if 0 <= px < size and 0 <= py < size:
+    r_raw = np.asarray(ranges_canon, dtype=np.float32)
+    v_raw = np.asarray(valid_canon, dtype=np.uint8)
+    sel_raw = (v_raw != 0) & (r_raw > 0.05) & (r_raw <= max_range_m)
+    if np.any(sel_raw):
+        ang_rad = canonical_angles_rad(len(r_raw))[sel_raw]
+        ds = r_raw[sel_raw]
+        pxs = np.rint(cx - ds * np.sin(ang_rad) * ppm).astype(np.int32)
+        pys = np.rint(cy - ds * np.cos(ang_rad) * ppm).astype(np.int32)
+        inb = (pxs >= 0) & (pxs < size) & (pys >= 0) & (pys < size)
+        for px, py, d in zip(pxs[inb].tolist(), pys[inb].tolist(), ds[inb].tolist()):
             col = (40, 50, 255) if d <= stop_dist_m else (
                 (0, 200, 255) if d <= avoid_dist_m else (80, 235, 120)
             )

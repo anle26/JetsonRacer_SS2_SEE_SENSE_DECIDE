@@ -21,6 +21,7 @@ import threading
 import time
 
 import cv2
+import numpy as np
 
 from .lidar_io import (
     EVENT_TAG_BY_NAME,
@@ -136,7 +137,9 @@ class SenseLidarUI(object):
 
     AUTO_SCAN_TIMEOUT_S = 0.75  # Chap nhan mat scan ngan; watchdog PCA mac dinh la 0.8s.
     AUTO_MAX_SCAN_AGE_S = 0.35  # Khong tinh lenh moi tu scan qua 350ms.
-    RADAR_INTERVAL_S = 0.25
+    RADAR_INTERVAL_S = 0.45       # ~2.2 Hz khi IDLE de khong nghen WebSocket JupyterLab qua WiFi.
+    RADAR_INTERVAL_AUTO_S = 0.65  # ~1.5 Hz khi dang AUTO (giong Tab 1 SEE) de luon realtime, 0 delay.
+    RADAR_MAX_STALE_S = 0.75      # Bo qua frame radar cu hon 0.75s, khong gui frame tre len trinh duyet.
 
     def __init__(self, lidar_source='udp', drive_mode='ros_cmd_vel',
                  shared_driver=None, vehicle_id='jetracer_01',
@@ -202,6 +205,9 @@ class SenseLidarUI(object):
         self._last_pts = 0
         self._latest_radar_jpg = b''
         self._log_lines = []
+        self._log_dirty = False
+        self._radar_busy = False
+        self._force_vis = False
         self.kb = KeyboardRampController(
             v_fwd=float(self.ccfg.get('throttle_max', 0.24)),
             v_rev=0.22,
@@ -503,10 +509,17 @@ class SenseLidarUI(object):
     def get_radar_jpg(self):
         return self._latest_radar_jpg
 
-    def _log(self, msg):
+    def _log(self, msg, defer_ui=False):
         self._log_lines.append('[%s] %s' % (time.strftime('%H:%M:%S'), msg))
         if len(self._log_lines) > 8:
             self._log_lines = self._log_lines[-8:]
+        if defer_ui:
+            self._log_dirty = True
+            return
+        self._flush_log_ui()
+
+    def _flush_log_ui(self):
+        self._log_dirty = False
         self.log_box.value = '<pre style="font-size:11px;max-height:110px;overflow:auto;">%s</pre>' % (
             '\n'.join(reversed(self._log_lines))
         )
@@ -679,6 +692,8 @@ class SenseLidarUI(object):
             self.control_state = 'AUTO'
             self._start_t = time.monotonic()
             self._last_auto_scan_t = self._start_t
+            self._radar_pending = None
+            self._force_vis = True
             if self.chk_run_bag.value:
                 self._run_logger = _SenseRunCsvLogger(log_dir=self.log_dir)
                 if self.dd_source.value in ('udp', 'rospy') and not self.recording:
@@ -688,6 +703,11 @@ class SenseLidarUI(object):
         self.btn_auto.disabled = True
         self.btn_stop.disabled = False
         self.btn_manual.description = 'BAT LAI TAY CAM'
+        self.status_html.value = (
+            '<div style="padding:6px 10px;border-radius:6px;background:#dcfce7;color:#166534;font-weight:700;">'
+            '<b>SENSE [AUTO - DANG CHAY]</b> | Drive=%s — Dang nhan scan LiDAR moi nhat...'
+            '</div>' % self.dd_drive.value
+        )
         self._log('BAT DAU CHAY TU HANH SENSE (%s)!' % self.dd_drive.value)
 
     def _on_toggle_manual(self, _btn=None):
@@ -911,7 +931,7 @@ class SenseLidarUI(object):
                 ev_list = getattr(self.nav, 'event_log', None)
                 if ev_list and len(ev_list) > self._nav_log_seen:
                     for ev in ev_list[self._nav_log_seen:]:
-                        self._log('[NAV] %s' % ev.get('msg', ''))
+                        self._log('[NAV] %s' % ev.get('msg', ''), defer_ui=True)
                     self._nav_log_seen = len(ev_list)
             elif self.control_state == 'AUTO':
                 nav_mode = 'WAIT_FRESH_SCAN'
@@ -940,8 +960,10 @@ class SenseLidarUI(object):
                         event_tag=EVENT_TAG_BY_NAME.get(self.current_event, 0),
                     )
 
-            if now - last_vis >= self.RADAR_INTERVAL_S:
+            vis_int = self.RADAR_INTERVAL_AUTO_S if self.control_state == 'AUTO' else self.RADAR_INTERVAL_S
+            if (self._force_vis or (now - last_vis >= vis_int)) and not self._radar_busy:
                 last_vis = now
+                self._force_vis = False
                 # Chi giu frame hien thi moi nhat de ve radar khong chan vong dieu khien.
                 if out is not None and self.nav.last_recon_r is not None and self.nav.last_recon_mask is not None:
                     ex_v, ey_v, eyaw_v = self.nav.est_pose
@@ -975,14 +997,29 @@ class SenseLidarUI(object):
             ready.wait()
             ready.clear()
             pending = self._radar_pending
+            self._radar_pending = None
             if not stop.is_set() and pending is not None:
-                self._render_radar(stop, *pending)
+                self._radar_busy = True
+                try:
+                    self._render_radar(stop, *pending)
+                except Exception:
+                    pass
+                finally:
+                    self._radar_busy = False
 
     def _render_radar(self, stop, fr, scan_params, st, nav_mode, target_deg,
                       travel_m, use_s, use_t, scan_dts, auto_start,
                       r180=None, v180=None, recon_snap=None):
-        r360, v360 = resample_frame(fr, 360, *scan_params)
-        pts = int(v360.sum())
+        if (time.monotonic() - float(fr.ts_mono)) > self.RADAR_MAX_STALE_S:
+            return
+        rmin_v, rmax_v = float(scan_params[0]), float(scan_params[1])
+        if r180 is not None and v180 is not None:
+            r_draw, v_draw = r180, v180
+            raw_r = np.asarray(fr.ranges, dtype=np.float32)
+            pts = int(np.sum(np.isfinite(raw_r) & (raw_r >= rmin_v) & (raw_r <= rmax_v)))
+        else:
+            r_draw, v_draw = resample_frame(fr, 180, *scan_params)
+            pts = int(v_draw.sum())
         hz = len(scan_dts) / sum(scan_dts) if scan_dts else 0.0
         writer = self.writer
         rec_n = writer.n_written if writer is not None else 0
@@ -1027,7 +1064,7 @@ class SenseLidarUI(object):
         seg_s = (' | seg=%d' % len(man_segs)) if man_segs else ''
         u_s = ' | U-CUT!' if u_segs else ''
         radar = render_radar_bgr(
-            r360, v360, size=360, max_range_m=3.2,
+            r_draw, v_draw, size=312, max_range_m=3.2,
             vehicle_len_m=float(self.vcfg.get('length_m', 0.25)),
             vehicle_wid_m=float(self.vcfg.get('width_m', 0.16)),
             stop_dist_m=float(self.nav.params['reverse_trigger_m']),
@@ -1042,16 +1079,18 @@ class SenseLidarUI(object):
                     nav_mode, travel_m, seg_s, u_s, 'ON' if self.recording else 'OFF', rec_n, use_s, use_t),
             ],
         )
-        ok_jpg, buf = cv2.imencode('.jpg', radar, [int(cv2.IMWRITE_JPEG_QUALITY), 76])
+        ok_jpg, buf = cv2.imencode('.jpg', radar, [int(cv2.IMWRITE_JPEG_QUALITY), 55])
         if stop.is_set():
+            return
+        if auto_start != self._start_t or (target_deg is not None and self.control_state != 'AUTO'):
             return
         self._last_pts = pts
         if ok_jpg:
             self._latest_radar_jpg = buf.tobytes()
             self.img_radar.value = self._latest_radar_jpg
+        if self._log_dirty:
+            self._flush_log_ui()
 
-        if auto_start != self._start_t or (target_deg is not None and self.control_state != 'AUTO'):
-            return
         bg = '#dcfce7' if self.control_state in ('AUTO', 'KEYBOARD') else (
             '#dbeafe' if self.recording else ('#fef3c7' if self.control_state == 'MANUAL' else '#e2e8f0')
         )
