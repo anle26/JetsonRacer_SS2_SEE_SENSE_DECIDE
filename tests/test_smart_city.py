@@ -391,27 +391,70 @@ def test_fsm_see_sense_decide():
         'Close curb sign must still beat tiny far next-intersection sign: %s' % o
     )
 
-    # 18. Bien CAM VAO (sign_no_entry): chi duoc DI THANG hoac RE TRAI -> UU TIEN DI THANG!
-    # 18a. Nga tu co ca duong THANG va nhanh TRAI mo -> PHAI chon DI THANG (NO_ENTRY_STRAIGHT), KHONG re trai!
-    ctrl.reset()
-    ne_close = [{'class_id': 5, 'class_name': 'sign_no_entry', 'conf': 0.90, 'h': 52.0, 'cx': 275.0}]
-    ctrl.step(road_4way, ne_close, 0.10, 21.0, ran_yolo=True)
-    o = ctrl.step(road_4way, ne_close, 0.10, 21.1, ran_yolo=True)
-    assert o['mode'] == 'NO_ENTRY_STRAIGHT' and abs(o['steer']) < 0.25, (
-        'NO_ENTRY with straight open MUST prioritize going straight: %s' % o
-    )
-    # Di thang qua bien (>= 0.55s) -> hoan tat GO_STRAIGHT & tra ve LANE_FOLLOW!
-    for k in range(6):
-        o = ctrl.step(road_4way, [], 0.10, 21.2 + k * 0.10, ran_yolo=True)
-    assert o['mode'] == 'LANE_FOLLOW' and any(e['action'] == 'GO_STRAIGHT' for e in ctrl.signs_obeyed)
+    # 18. Bien CAM VAO (sign_no_entry): TUYET DOI KHONG DI THANG!
+    #     Uu tien di theo bien lenh di kem neu co; neu chi co sign_no_entry -> re nhanh mo (random TRAI/PHAI neu ca 2 mo).
+    import random  # noqa: E402
 
-    # 18b. Nga 3 chu T phia truoc CUT (khong di thang duoc), ca trai & phai deu mo -> PHAI RE TRAI (khong vao cam phai)!
+    # 18a. Co bien lenh di kem (sign_turn_right) du sign_no_entry nam gan tam hon (cx=200 vs 265) -> PHAI di theo bien di kem!
     ctrl.reset()
-    road_t_both = _make_road_logits(True, True, False)
-    ctrl.step(road_t_both, ne_close, 0.10, 22.0, ran_yolo=True)
-    o = ctrl.step(road_t_both, ne_close, 0.10, 22.1, ran_yolo=True)
+    ne_with_right = [
+        {'class_id': 5, 'class_name': 'sign_no_entry', 'conf': 0.90, 'h': 32.0, 'cx': 200.0},
+        {'class_id': 3, 'class_name': 'sign_turn_right', 'conf': 0.88, 'h': 28.0, 'cx': 265.0},
+    ]
+    ctrl.step(road_4way, ne_with_right, 0.10, 21.0, ran_yolo=True)
+    o = ctrl.step(road_4way, ne_with_right, 0.10, 21.1, ran_yolo=True)
+    assert o['latched_sign'] == 'sign_turn_right' and o['mode'] == 'ARM_TURN_RIGHT', (
+        'Companion sign alongside NO_ENTRY must take priority: %s' % o
+    )
+
+    # 18b. Da khoa sign_no_entry truoc (khi chua toi nga tu), sau do bien di kem (sign_turn_left) xuat hien -> ghi de ngay!
+    ctrl.reset()
+    ne_far = [{'class_id': 5, 'class_name': 'sign_no_entry', 'conf': 0.90, 'h': 24.5, 'cx': 205.0}]
+    ne_plus_left = [
+        {'class_id': 5, 'class_name': 'sign_no_entry', 'conf': 0.90, 'h': 28.0, 'cx': 205.0},
+        {'class_id': 2, 'class_name': 'sign_turn_left', 'conf': 0.88, 'h': 30.0, 'cx': 268.0},
+    ]
+    ctrl.step(road_str, ne_far, 0.10, 21.3, ran_yolo=True)
+    o = ctrl.step(road_str, ne_far, 0.10, 21.4, ran_yolo=True)
+    assert o['latched_sign'] == 'sign_no_entry' and o['mode'] == 'ARM_NO_ENTRY'
+    # Khung 1 thay bien di kem -> khong random re som; khung 2 du vote -> ghi de ngay sang sign_turn_left!
+    o = ctrl.step(road_4way, ne_plus_left, 0.10, 21.5, ran_yolo=True)
+    assert o['mode'] == 'ARM_NO_ENTRY', 'Must wait 1 vote for visible companion sign: %s' % o
+    o = ctrl.step(road_4way, ne_plus_left, 0.10, 21.6, ran_yolo=True)
+    assert o['latched_sign'] == 'sign_turn_left' and o['mode'] == 'ARM_TURN_LEFT', (
+        'Companion sign must override latched NO_ENTRY immediately: %s' % o
+    )
+
+    # 18c. Chi co sign_no_entry tai nga 4 (L, F, R deu mo) -> KHONG BAO GIO di thang, random ca TRAI & PHAI!
+    random.seed(42)
+    ne_close = [{'class_id': 5, 'class_name': 'sign_no_entry', 'conf': 0.90, 'h': 30.0, 'cx': 205.0}]
+    chosen_modes = set()
+    for trial in range(20):
+        ctrl.reset()
+        ctrl.step(road_4way, ne_close, 0.10, 22.0 + trial * 0.5, ran_yolo=True)
+        o = ctrl.step(road_4way, ne_close, 0.10, 22.1 + trial * 0.5, ran_yolo=True)
+        assert o['mode'] in ('TURN_LEFT', 'TURN_RIGHT'), (
+            'NO_ENTRY on 4-way must NEVER go straight, got: %s' % o
+        )
+        chosen_modes.add(o['mode'])
+    assert chosen_modes == set(['TURN_LEFT', 'TURN_RIGHT']), (
+        'NO_ENTRY with both L & R open must randomly pick both left and right: %s' % chosen_modes
+    )
+
+    # 18d. Chi co nhanh PHAI mo (L cut, F cam, R mo) -> PHAI re PHAI; va khi LiDAR chan PHAI -> PHAI re TRAI!
+    ctrl.reset()
+    road_r_fwd = _make_road_logits(False, True, True)
+    ctrl.step(road_r_fwd, ne_close, 0.10, 22.0, ran_yolo=True)
+    o = ctrl.step(road_r_fwd, ne_close, 0.10, 22.1, ran_yolo=True)
+    assert o['mode'] == 'TURN_RIGHT' and o['steer'] > 0.5, (
+        'NO_ENTRY with only right branch open must turn RIGHT: %s' % o
+    )
+    ctrl.reset()
+    blk_r = LidarState(active=True, min_front_m=2.0, min_left_m=2.0, min_right_m=0.30)
+    ctrl.step(road_4way, ne_close, 0.10, 22.3, ran_yolo=True, lidar_state=blk_r)
+    o = ctrl.step(road_4way, ne_close, 0.10, 22.4, ran_yolo=True, lidar_state=blk_r)
     assert o['mode'] == 'TURN_LEFT' and o['steer'] < -0.5, (
-        'NO_ENTRY with straight closed MUST turn LEFT: %s' % o
+        'NO_ENTRY with right blocked by LiDAR must turn LEFT: %s' % o
     )
 
     # 19. Den giao thong 2 pha (APPROACH_RED -> WAIT_RED dung dung truoc vach & van thay den + giu yen qua khoang tat!):
