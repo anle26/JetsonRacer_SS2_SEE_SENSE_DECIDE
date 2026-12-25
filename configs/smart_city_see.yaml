@@ -55,8 +55,8 @@ smart_city:
   turn_steer_mag: 0.95
   turn_min_s: 1.80
   turn_duration_s: 2.55
-  left_turn_delay_s: 0.85
-  right_turn_delay_s: 1.00
+  left_turn_delay_s: 1.10
+  right_turn_delay_s: 1.10
   right_swing_out_s: 0.35
   right_swing_steer: 0.42
   # Sau moi lan re trai/phai, lui thang ngan + dung quet bien (0 = tat).
@@ -75,7 +75,8 @@ smart_city:
   white_border_cut: 1.0
   # Nguong y (0..240 BEV) khi vach ngang goc trang tien sat banh truoc -> chot diem re vao nga re trong hem!
   white_corner_trigger_y: 172.0
-  alley_offset_s: 0.20
+  # 0.00 = TAT cat som (xe luon di THANG DU 100% left/right_turn_delay_s); >0 = bat cat som hem/CW + tre (s)
+  alley_offset_s: 0.00
   alley_align_frac: 0.62
   stop_hold_s: 3.2
   stop_cooldown_s: 6.0

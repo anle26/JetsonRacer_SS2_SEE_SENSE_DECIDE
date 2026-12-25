@@ -27,7 +27,7 @@ SLIDER_SPECS = (
     ('left_turn_delay_s', 'DI THANG THEM re TRAI (s)', 0.00, 3.50, 0.05),
     ('right_turn_delay_s', 'DI THANG THEM re PHAI (s)', 0.00, 3.50, 0.05),
     ('right_swing_out_s', 'MO CUA re phai (s)', 0.00, 0.80, 0.05),
-    ('alley_offset_s', 'TRE vao hem (mat vang) (s)', 0.00, 1.00, 0.05),
+    ('alley_offset_s', 'CAT SOM hem/CW (0=TAT) (s)', 0.00, 1.00, 0.05),
     ('yellow_lane_offset_px', 'LECH PHAI vach vang (px)', -60.0, 60.0, 2.0),
     ('road_roi_top', 'CHAN TROI Lane (y/H)', 0.34, 0.65, 0.01),
     ('turn_duration_s', 'THOI GIAN cua (>90 deg) (s)', 0.80, 4.50, 0.05),

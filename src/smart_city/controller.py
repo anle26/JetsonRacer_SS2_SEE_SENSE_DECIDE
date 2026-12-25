@@ -153,8 +153,8 @@ class SmartCityController(object):
             'turn_steer_mag': 0.95,
             'turn_min_s': 1.80,
             'turn_duration_s': 2.55,
-            'left_turn_delay_s': 0.85,
-            'right_turn_delay_s': 1.00,
+            'left_turn_delay_s': 1.10,
+            'right_turn_delay_s': 1.10,
             'right_swing_out_s': 0.35,   # Mo cua trai nhe truoc khi be PHAI (co khoa mep BEV, 0 = tat)
             'right_swing_steer': 0.42,   # Do danh lai trai khi mo cua phai
             'post_turn_reverse_s': 0.55, # Lui thang sau moi lan re trai/phai (0 = tat)
@@ -168,7 +168,7 @@ class SmartCityController(object):
             'yellow_alley_trigger': 1.0,   # 1.0 = mat line vang + BEV mo hem -> chot dung mieng hem de re vao
             'white_border_cut': 1.0,       # 1.0 = tach bien bang line TRANG lien net + vien DO (cat sach dao xanh soc den!)
             'white_corner_trigger_y': 172.0,  # Nguong y (0..240 BEV) khi vach ngang goc trang tien sat banh truoc -> chot diem re!
-            'alley_offset_s': 0.20,        # Tre nhich thang ngan sau khi mat line vang tai mieng hem roi be lai
+            'alley_offset_s': 0.00,        # 0.0 = TAT cat som (luon di DU DI THANG THEM); >0 = bat cat som hem/CW + tre (s)
             'alley_align_frac': 0.62,      # Tu 62% thoi gian cua: neu BEV thay hem thang giua -> thoat cua som bam hem
             'stop_hold_s': 3.2,
             'stop_cooldown_s': 6.0,
@@ -217,6 +217,7 @@ class SmartCityController(object):
         self.delay_sign_visible = False
         self.delay_elapsed_s = 0.0
         self.delay_target_s = 0.0
+        self._delay_base_target_s = 0.0
         self._alley_locked_in_delay = False
         self.swing_sign = None
         self.swing_elapsed_s = 0.0
@@ -462,9 +463,15 @@ class SmartCityController(object):
             r_bev = ((comb_bev >> 1) & 1).astype(np.uint8)
             cw_bev = (((comb_bev >> 2) & 1) | cw_bev2).astype(np.uint8)
 
-            cw_row_hits = np.flatnonzero(cw_bev[12:94, 16:112].sum(axis=1) >= 6)
-            if len(cw_row_hits) >= 2:
-                out['cw_y'] = float(int(cw_row_hits[-1]) + 12) * sy
+            # Chi lay crosswalk NAM TRONG mat duong (ego_road), do rong ngang >= 16px (tren 128px BEV)
+            # va >= 3 hang co >= 8px -> loai bao nham CW tu vien trang / loang sang tren duong thang!
+            cw_in = (cw_bev & ego_road) if ego_road is not None else cw_bev
+            cw_band = cw_in[12:94, 16:112]
+            cw_row_hits = np.flatnonzero(cw_band.sum(axis=1) >= 8)
+            if len(cw_row_hits) >= 3:
+                cw_cols = np.flatnonzero(cw_band[cw_row_hits].any(axis=0))
+                if len(cw_cols) >= 8 and (int(cw_cols[-1]) - int(cw_cols[0])) >= 16:
+                    out['cw_y'] = float(int(cw_row_hits[-1]) + 12) * sy
 
             w_bev = cv2.morphologyEx(w_bev, cv2.MORPH_CLOSE, self._wb_k3)
             nw, wlbl, wstats, _ = cv2.connectedComponentsWithStats(w_bev, connectivity=8)
@@ -613,7 +620,16 @@ class SmartCityController(object):
         self.delay_sign = sign_name
         self.delay_elapsed_s = 0.0
         self.delay_target_s = d
+        self._delay_base_target_s = d
         self._alley_locked_in_delay = False
+        # Xoa sach bo nho goc trang / CW / mat vang truoc khi qua bien de KHONG bao gio cat som tu du lieu cu!
+        self._peak_corner_l_y = 0.0
+        self._peak_corner_r_y = 0.0
+        self._peak_corner_l_rem = 0.0
+        self._peak_corner_r_rem = 0.0
+        self._peak_cw_y = 0.0
+        self._peak_cw_rem = 0.0
+        self.yellow_gap_t = 0.0
         self._log(sim_t, 'Da qua %s -> di thang them %.2fs roi re' % (sign_name, d))
         self.latched_sign = None
         self.latched_max_h = 0.0
@@ -1250,28 +1266,42 @@ class SmartCityController(object):
         # ---- PHA DI THANG THEM SAU KHI QUA BIEN (DELAY_TURN_LEFT / DELAY_TURN_RIGHT) ----
         if self.fsm_state in ('DELAY_TURN_LEFT', 'DELAY_TURN_RIGHT'):
             if self.delay_sign_visible:
-                # Bien bao van con o truoc mui xe -> giu dong ho tre o 0 cho den khi di QUA HAN bien!
+                # Bien bao van con o truoc mui xe -> giu dong ho tre o 0 & khoi phuc du delay goc!
                 self.delay_elapsed_s = 0.0
+                self.delay_target_s = self._delay_base_target_s
+                self._alley_locked_in_delay = False
+                self._peak_corner_l_y = 0.0
+                self._peak_corner_r_y = 0.0
+                self._peak_corner_l_rem = 0.0
+                self._peak_corner_r_rem = 0.0
+                self._peak_cw_y = 0.0
+                self._peak_cw_rem = 0.0
+                self.yellow_gap_t = 0.0
             else:
                 self.delay_elapsed_s += dt
+            # Cat som theo mat line vang / goc trang / crosswalk CHI kich hoat khi `alley_offset_s > 0.01`!
+            # Khi `alley_offset_s == 0.00` -> TAT hoan toan cat som, xe luon di THANG DU 100% `DI THANG THEM`!
+            alley_off = float(self.params.get('alley_offset_s', 0.0))
+            early_cut_enabled = (alley_off > 0.01)
             # 1) Neu dang chay vong ngoai co vach VANG va mat line vang + BEV mo hem -> chot dung mieng hem!
-            if (float(self.params.get('yellow_alley_trigger', 1.0)) >= 0.5
+            if (early_cut_enabled
+                    and float(self.params.get('yellow_alley_trigger', 1.0)) >= 0.5
                     and not self.delay_sign_visible
                     and not self._alley_locked_in_delay
                     and self.yellow_seen_rem_s > 0.0
                     and self.yellow_gap_t >= 0.14):
                 want = 'left' if self.delay_dir < 0 else 'right'
                 if openings[want] >= 0.22:
-                    off_s = max(0.0, float(self.params.get('alley_offset_s', 0.20)))
-                    self.delay_target_s = min(self.delay_target_s, self.delay_elapsed_s + off_s)
+                    self.delay_target_s = min(self.delay_target_s, self.delay_elapsed_s + alley_off)
                     self._alley_locked_in_delay = True
-                    self._log(sim_t, 'Mat line vang + BEV mo %s -> chot mieng hem (+%.2fs)!' % (want.upper(), off_s))
+                    self._log(sim_t, 'Mat line vang + BEV mo %s -> chot mieng hem (+%.2fs)!' % (want.upper(), alley_off))
 
             # 2) Trong hem nho (khong co vach vang): ket hop ca GOC NGANG TRANG & VACH QUA DUONG (CROSSWALK)!
             #    - Goc ngang trang ben huong re tien sat banh truoc (y >= trigger_y) hoac vua di qua day BEV, HOAC
             #    - Vach qua duong (crosswalk ngay truoc nga tu!) vua di qua banh truoc (y >= 190 hoac vua thoat day BEV)!
             trig_y = float(self.params.get('white_corner_trigger_y', 172.0))
-            if (float(self.params.get('white_border_cut', 1.0)) >= 0.5
+            if (early_cut_enabled
+                    and float(self.params.get('white_border_cut', 1.0)) >= 0.5
                     and trig_y > 20.0
                     and not self.delay_sign_visible
                     and not self._alley_locked_in_delay):
@@ -1282,16 +1312,15 @@ class SmartCityController(object):
                 reached_cw = (self.crosswalk_y is not None and self.crosswalk_y >= min(215.0, trig_y + 18.0))
                 cleared_cw = (self._peak_cw_y >= 160.0 and (self.crosswalk_y is None or self.crosswalk_y < self._peak_cw_y - 45.0))
                 if reached_corner or cleared_corner or reached_cw or cleared_cw:
-                    off_s = max(0.0, float(self.params.get('alley_offset_s', 0.20)))
-                    self.delay_target_s = min(self.delay_target_s, self.delay_elapsed_s + off_s)
+                    self.delay_target_s = min(self.delay_target_s, self.delay_elapsed_s + alley_off)
                     self._alley_locked_in_delay = True
                     side_s = 'TRAI' if self.delay_dir < 0 else 'PHAI'
                     if reached_corner or cleared_corner:
                         self._log(sim_t, 'Qua goc line TRANG %s (y=%.0f) -> chot diem re (+%.2fs)!' % (
-                            side_s, want_y if want_y is not None else peak_y, off_s))
+                            side_s, want_y if want_y is not None else peak_y, alley_off))
                     else:
                         self._log(sim_t, 'Qua vach CROSSWALK (y=%.0f) -> chot nga tu re %s (+%.2fs)!' % (
-                            self.crosswalk_y if self.crosswalk_y is not None else self._peak_cw_y, side_s, off_s))
+                            self.crosswalk_y if self.crosswalk_y is not None else self._peak_cw_y, side_s, alley_off))
             hit_wall_soon = (self.dead_end_t >= 0.30)
             if self.delay_elapsed_s >= self.delay_target_s or hit_wall_soon:
                 swing_s = float(self.params.get('right_swing_out_s', 0.35))

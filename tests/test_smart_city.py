@@ -493,6 +493,46 @@ def test_fsm_see_sense_decide():
     angled_red = [{'class_id': 7, 'class_name': 'tl_red', 'conf': 0.85, 'h': 16.0, 'cx': 92.0, 'cy': 32.0}]
     o = ctrl.step(road_str, angled_red, 0.10, 27.1, ran_yolo=True)
     assert o['mode'] == 'APPROACH_RED', 'Angled overhead TL (cx=92, cy=32) must be detected: %s' % o
+
+    # 20. Bao dam khong bi cua som khi `alley_offset_s == 0.0` (mac dinh) + xoa bo nho CW/corner cu!
+    # 20a. `alley_offset_s == 0.0`, `left_turn_delay_s == 1.10`: du co vach CROSSWALK + mat line vang + goc trang
+    #      ngay sau khi qua bien -> PHAI di thang DU 1.10s, KHONG duoc cat som!
+    ctrl.reset()
+    ctrl.update_params({'left_turn_delay_s': 1.10, 'alley_offset_s': 0.0, 'white_corner_trigger_y': 170.0})
+    ctrl.step(road_wide, tl_cw, 0.10, 28.0, ran_yolo=True, frame_bgr=img_yel_r)
+    ctrl.step(road_wide, tl_cw, 0.10, 28.1, ran_yolo=True, frame_bgr=img_yel_r)
+    ctrl.step(road_wide, [], 0.12, 28.22, ran_yolo=True, frame_bgr=alley_near_cw)
+    o = ctrl.step(road_wide, [], 0.12, 28.34, ran_yolo=True, frame_bgr=alley_near_cw)
+    assert o['mode'] == 'DELAY_TURN_LEFT'
+    # 9 buoc x 0.10s = 0.90s (+0.10s dau = 1.00s < 1.10s) du crosswalk & mat line vang -> VAN PHAI DELAY_TURN_LEFT!
+    for k in range(9):
+        o = ctrl.step(road_alley_l, [], 0.10, 28.44 + k * 0.10, ran_yolo=True, frame_bgr=alley_near_cw)
+        assert o['mode'] == 'DELAY_TURN_LEFT', 'alley_offset_s=0 must NEVER cut 1.10s short (step %d): %s' % (k, o['mode'])
+    # Buoc thu 10 (1.10s >= 1.10s) -> bat dau TURN_LEFT!
+    o = ctrl.step(road_alley_l, [], 0.12, 29.46, ran_yolo=True, frame_bgr=alley_near_cw)
+    assert o['mode'] == 'TURN_LEFT', 'Must turn after full 1.10s delay: %s' % o['mode']
+
+    # 20b. Khi BAT cat som (`alley_offset_s = 0.20`), CW/goc trang nhin thay TRUOC khi qua bien
+    #      phai bi xoa sach khi vao DELAY_TURN -> KHONG duoc cat som o t=0.10s!
+    ctrl.reset()
+    ctrl.update_params({'left_turn_delay_s': 1.10, 'alley_offset_s': 0.20, 'white_corner_trigger_y': 170.0})
+    ctrl.step(road_wide, tl_cw, 0.10, 30.0, ran_yolo=True, frame_bgr=alley_near_cw)
+    ctrl.step(road_wide, tl_cw, 0.10, 30.1, ran_yolo=True, frame_bgr=alley_near_cw)
+    ctrl.step(road_wide, [], 0.12, 30.22, ran_yolo=True, frame_bgr=alley_near_cw)
+    # Luc vao DELAY_TURN_LEFT: khung hinh nay KHONG con crosswalk -> bo nho cu phai bi reset!
+    o = ctrl.step(road_wide, [], 0.12, 30.34, ran_yolo=True, frame_bgr=alley_no_cw)
+    assert o['mode'] == 'DELAY_TURN_LEFT'
+    for k in range(5):
+        o = ctrl.step(road_wide, [], 0.10, 30.44 + k * 0.10, ran_yolo=True, frame_bgr=alley_no_cw)
+        assert o['mode'] == 'DELAY_TURN_LEFT', 'Stale CW from before sign must NOT cut delay early (step %d): %s' % (k, o['mode'])
+
+    # 20c. Duong thang co vien trang + vach vang dut (khong co crosswalk) -> KHONG bao nham CW!
+    ctrl.reset()
+    straight_yel_white = alley_no_cw.copy()
+    for yk in range(110, 232, 26):
+        cv2.rectangle(straight_yel_white, (156, yk), (164, yk + 14), (20, 225, 235), -1)
+    ctrl.step(road_wide, [], 0.10, 31.0, ran_yolo=True, frame_bgr=straight_yel_white)
+    assert ctrl.crosswalk_y is None, 'Straight road with white borders + yellow dashes must NOT fake CW: %s' % ctrl.crosswalk_y
     print('[OK] test_fsm_see_sense_decide')
 
 
