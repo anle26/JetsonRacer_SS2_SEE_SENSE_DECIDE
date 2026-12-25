@@ -84,6 +84,7 @@ SENSE_SLIDER_SPECS = (
     ('bubble_radius_m', 'PHONG vat can (m)', 0.08, 0.32, 0.01),
     ('reverse_trigger_m', 'NGUONG lui (m)', 0.15, 0.45, 0.01),
     ('reverse_duration_s', 'THOI GIAN lui (s)', 0.25, 1.50, 0.05),
+    ('checkpoint_back_m', 'LUI CHECKPOINT (m)', 0.09, 0.45, 0.02),
     ('junction_bias', 'UU TIEN nga 3 (-1P/+1T)', -1.0, 1.0, 0.2),
     ('angle_offset_deg', 'GOC LECH LiDAR (deg)', -180.0, 180.0, 1.0),
 )

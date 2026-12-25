@@ -42,6 +42,7 @@
     "wall_repulse_gain": 0.46,
     "reverse_trigger_m": 0.22,
     "reverse_duration_s": 0.68,
+    "checkpoint_back_m": 0.20,
     "avoid_dist_m": 0.78,
     "loop_min_dist_m": 8.0,
     "loop_goal_radius_m": 0.55,

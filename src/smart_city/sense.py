@@ -1014,6 +1014,7 @@ class LidarGapNavigator(object):
             'wall_repulse_gain': 0.46,
             'reverse_trigger_m': 0.22,
             'reverse_duration_s': 0.68,
+            'checkpoint_back_m': 0.20,   # khoang lui checkpoint truoc mep cua re (m) de xe du da cua sang nhanh khac
             'avoid_dist_m': 0.78,
             'loop_min_dist_m': 8.0,
             'loop_goal_radius_m': 0.55,
@@ -1271,22 +1272,37 @@ class LidarGapNavigator(object):
 
     def _save_checkpoint(self, opening_pose, edge_offset, side, f_open, other_open, sim_t):
         ox, oy, oyaw = opening_pose
-        # Luu diem tren vet xe, lui 9 cm tu lan dau thay cua re.
-        # Dung ca doan giua hai breadcrumb de diem dung khong phu thuoc vao khoang lay mau.
-        target = 0.09 - edge_offset
+        # Luu diem tren vet xe, lui `checkpoint_back_m` (mac dinh 20 cm) tu lan dau thay cua re
+        # de xe thoat han khoi mieng nga ba va co du khoang thang lay da cua sang nhanh kia.
+        # Neu doan duong thang truoc nga ba ngan hon `target`, tu dong lay diem thang xa nhat >= 9 cm.
+        back_m = max(0.09, min(0.55, float(self.params.get('checkpoint_back_m', 0.20))))
+        target = back_m - edge_offset
+        min_target = 0.09 - edge_offset
         c, s = math.cos(oyaw), math.sin(oyaw)
+        chosen = None
+        fallback = None
         for i in range(len(self.breadcrumbs) - 1, -1, -1):
             bx, by, byaw = self.breadcrumbs[i]
             behind = (ox - bx) * c + (oy - by) * s
-            if behind >= target:
-                nx, ny, _ = self.breadcrumbs[i + 1] if i + 1 < len(self.breadcrumbs) else opening_pose
-                span = (nx - bx) * c + (ny - by) * s
-                if not 0.0 < span < 0.32:
-                    return
-                alpha = min(1.0, (behind - target) / span)
-                ax, ay, ayaw = bx + alpha * (nx - bx), by + alpha * (ny - by), byaw
-                idx = i
+            nx, ny, _ = self.breadcrumbs[i + 1] if i + 1 < len(self.breadcrumbs) else opening_pose
+            span = (nx - bx) * c + (ny - by) * s
+            aligned_bc = math.cos(byaw - oyaw) >= math.cos(math.radians(28.0))
+            if not aligned_bc and fallback is not None:
                 break
+            if not (0.0 < span < 0.32):
+                if fallback is not None:
+                    break
+                continue
+            if behind >= target:
+                alpha = min(1.0, max(0.0, (behind - target) / span))
+                chosen = (bx + alpha * (nx - bx), by + alpha * (ny - by), byaw, i)
+                break
+            if behind >= min_target and aligned_bc:
+                fallback = (bx, by, byaw, i)
+        if chosen is not None:
+            ax, ay, ayaw, idx = chosen
+        elif fallback is not None:
+            ax, ay, ayaw, idx = fallback
         else:
             return
         junction_xy = (ox + (0.24 + edge_offset) * c, oy + (0.24 + edge_offset) * s)
@@ -2505,8 +2521,10 @@ class LidarGapNavigator(object):
             elif self._rev_elapsed < 0.24:
                 thr, s_out = 0.0, 0.0
             else:
-                slow = float(np.clip(along / 0.28, 0.65, 1.0)) if on_approach else 1.0
-                thr = -abs(float(self.params['v_reverse'])) * slow
+                # Khong giam ga lui xuong duoi vung chet ma sat ESC (~0.18) de xe that khong dung som truoc checkpoint!
+                v_rev = abs(float(self.params['v_reverse']))
+                slow = float(np.clip(along / 0.28, 0.85, 1.0)) if on_approach else 1.0
+                thr = -max(min(v_rev, 0.18), v_rev * slow)
             self._prev_steer, self._prev_thr = s_out, thr
             return _pack_out(self.mode, s_out, thr)
 
@@ -2698,7 +2716,7 @@ class LidarGapNavigator(object):
 
             # Chi thoat BRANCH_TURN khi xe da thang goc (|yaw_err| <= 20 deg) VA DA VAO SAU >= 0.55m TRONG NHANH MOI!
             entered_branch = proj_in >= 0.55 and aligned
-            if entered_branch or self._branch_turn_t >= 7.0:
+            if entered_branch or self._branch_turn_t >= 8.5:
                 self._branch_turn_yaw = None
                 self._branch_origin_xy = None
                 self.mode = 'FTG_CRUISE'
