@@ -202,6 +202,346 @@ def reconstruct_sparse_scan(ranges_180, valid_180, max_range_m=4.0,
     return recon, mask
 
 
+def _extract_1d_manhattan_segments(c_arr, t_arr, is_live, live_lux, live_luy, live_r,
+                                   axis, phi_m, bin_m=0.04, inlier_tol_m=0.055,
+                                   max_bridge_m=0.72, min_len_m=0.16, min_pts=3):
+    """Nhom cac diem cung nam tren 1 duong thang (axis='H': my=const, 'V': mx=const) va noi thanh doan thang.
+
+    Chi noi qua khoang trong (toi da `max_bridge_m`) khi KHONG co >= 2 tia do that xuyen sau qua doan trong do!
+    """
+    n = int(c_arr.size)
+    if n < min_pts:
+        return []
+    inv_b = 1.0 / float(bin_m)
+    bins = np.floor(c_arr * inv_b + 0.5).astype(np.int32)
+    uniq, cnts = np.unique(bins, return_counts=True)
+    order = np.argsort(-cnts)
+
+    used = np.zeros(n, dtype=bool)
+    cos_p = math.cos(phi_m)
+    sin_p = math.sin(phi_m)
+    segs = []
+
+    for idx_u in order:
+        if int(cnts[idx_u]) < 2:
+            break
+        c_seed = float(uniq[idx_u]) * float(bin_m)
+        cand = (~used) & (np.abs(c_arr - c_seed) <= inlier_tol_m)
+        if int(np.sum(cand)) < min_pts:
+            continue
+        c_line = float(np.median(c_arr[cand]))
+        inliers = (~used) & (np.abs(c_arr - c_line) <= inlier_tol_m)
+        if int(np.sum(inliers)) < min_pts:
+            continue
+        used[inliers] = True
+        c_line = float(np.median(c_arr[inliers]))
+
+        ts = np.sort(t_arr[inliers])
+        # Tinh toa do giao diem cua cac tia do that (live rays) voi duong thang c = c_line de chan noi qua cua mo!
+        if abs(c_line) >= 0.10 and live_r.size > 0:
+            if axis == 'H':
+                toward = (c_line * live_luy) > 0.08
+                denom = np.where(toward, live_luy, 1.0)
+                r_hit = np.where(toward, c_line / denom, -1.0)
+                t_hit = r_hit * live_lux
+            else:
+                toward = (c_line * live_lux) > 0.08
+                denom = np.where(toward, live_lux, 1.0)
+                r_hit = np.where(toward, c_line / denom, -1.0)
+                t_hit = r_hit * live_luy
+            pen_mask = toward & (r_hit > 0.12) & (live_r > (r_hit + 0.18))
+            pen_t = t_hit[pen_mask]
+        else:
+            pen_t = np.zeros(0, dtype=np.float32)
+
+        # Noi cac diem lien tiep doc theo duong thang thanh tung doan lien mach (tach tai cua mo / khoang trong lon)
+        start_i = 0
+        m_pts = int(ts.size)
+        for k in range(m_pts):
+            split_here = (k == m_pts - 1)
+            if not split_here:
+                gap = float(ts[k + 1] - ts[k])
+                t_mid = 0.5 * (float(ts[k]) + float(ts[k + 1]))
+                sin_inc = abs(c_line) / max(0.05, math.hypot(c_line, t_mid))
+                # Vat ly LiDAR Formex: goc chieu gan vuong goc (sin_inc >= 0.42) phan xa rat tot,
+                # khoang trong > 0.34m la CUA MO / HANH LANG 51.5cm (tuyet doi KHONG noi bit ngang duong!).
+                # Chi cho phep noi cau dai toi `max_bridge_m` o tuong doc goc liec (sin_inc < 0.42).
+                bridge_lim = 0.34 if sin_inc >= 0.42 else float(max_bridge_m)
+                if gap > bridge_lim:
+                    split_here = True
+                elif abs(c_line) < 0.14 and float(ts[k]) < 0.0 < float(ts[k + 1]):
+                    # Khong noi 2 tuong doi dien xuyen ngang qua than xe (0, 0)!
+                    split_here = True
+                elif gap > 0.14 and pen_t.size > 0:
+                    lo_g = float(ts[k]) + 0.05
+                    hi_g = float(ts[k + 1]) - 0.05
+                    if hi_g > lo_g:
+                        n_pen = int(np.sum((pen_t > lo_g) & (pen_t < hi_g)))
+                        if n_pen >= 2:
+                            split_here = True
+            if split_here:
+                t0 = float(ts[start_i])
+                t1 = float(ts[k])
+                n_seg = k - start_i + 1
+                if (t1 - t0) >= min_len_m and n_seg >= min_pts:
+                    if axis == 'H':
+                        mx0, my0, mx1, my1 = t0, c_line, t1, c_line
+                    else:
+                        mx0, my0, mx1, my1 = c_line, t0, c_line, t1
+                    vx0 = mx0 * cos_p - my0 * sin_p
+                    vy0 = mx0 * sin_p + my0 * cos_p
+                    vx1 = mx1 * cos_p - my1 * sin_p
+                    vy1 = mx1 * sin_p + my1 * cos_p
+                    segs.append({
+                        'axis': axis,
+                        'c': c_line,
+                        't0': t0,
+                        't1': t1,
+                        'n_pts': n_seg,
+                        'x0': round(vx0, 3),
+                        'y0': round(vy0, 3),
+                        'x1': round(vx1, 3),
+                        'y1': round(vy1, 3),
+                    })
+                start_i = k + 1
+    return segs
+
+
+def extract_manhattan_wall_segments(recon_r, recon_mask, ang_deg, ux, uy,
+                                    phi_m=0.0, max_range_m=3.10):
+    """Noi cac cham LiDAR + Map co dinh thanh tap doan thang tuong vuong goc 0/90 deg (Manhattan).
+
+    Tra ve (h_segs, v_segs, phi_m):
+      - `h_segs`: cac doan tuong chay doc theo truc truoc-sau xe (`my = const`).
+      - `v_segs`: cac doan tuong chan ngang vuong goc truoc/sau (`mx = const`).
+    """
+    r = np.asarray(recon_r, dtype=np.float32)
+    mk = np.asarray(recon_mask, dtype=np.uint8)
+    real_m = ((mk == 1) | (mk == 3)) & (r >= 0.13) & (r <= float(max_range_m))
+    if int(np.sum(real_m)) < 6:
+        return [], [], float(phi_m)
+
+    px = r[real_m] * ux[real_m]
+    py = r[real_m] * uy[real_m]
+    is_live = (mk[real_m] == 1)
+
+    cos_p = math.cos(phi_m)
+    sin_p = math.sin(phi_m)
+    mx = px * cos_p + py * sin_p
+    my = -px * sin_p + py * cos_p
+
+    live_m = (mk == 1) & (r >= 0.13) & (r <= 3.95)
+    if np.any(live_m):
+        live_r = r[live_m]
+        live_lux = ux[live_m] * cos_p + uy[live_m] * sin_p
+        live_luy = -ux[live_m] * sin_p + uy[live_m] * cos_p
+    else:
+        live_r = np.zeros(0, dtype=np.float32)
+        live_lux = np.zeros(0, dtype=np.float32)
+        live_luy = np.zeros(0, dtype=np.float32)
+
+    h_segs = _extract_1d_manhattan_segments(
+        my, mx, is_live, live_lux, live_luy, live_r, 'H', phi_m
+    )
+    v_segs = _extract_1d_manhattan_segments(
+        mx, my, is_live, live_lux, live_luy, live_r, 'V', phi_m
+    )
+    return h_segs, v_segs, float(phi_m)
+
+
+def project_manhattan_walls_to_scan(recon_r, recon_mask, h_segs, v_segs, ux, uy, max_range_m=4.0):
+    """Chieu vector hoa cac doan tuong thang Manhattan da noi len bin mat tia (`mask == 0`),
+    giup lap kin tuong goc liec bang duong thang sac net ma KHONG bao gio ghi de tia do that."""
+    all_segs = list(h_segs or []) + list(v_segs or [])
+    if not all_segs:
+        return recon_r, recon_mask
+    out_r = recon_r.copy()
+    out_m = recon_mask.copy()
+    rmax = float(max_range_m)
+    live_m = (out_m == 1)
+    # Vector hoa (N_rays, N_segs) de chay < 0.3 ms tren Jetson Nano CPU!
+    arr = np.array([[s['x0'], s['y0'], s['x1'], s['y1']] for s in all_segs], dtype=np.float32)
+    x0 = arr[:, 0][None, :]
+    y0 = arr[:, 1][None, :]
+    sx = (arr[:, 2] - arr[:, 0])[None, :]
+    sy = (arr[:, 3] - arr[:, 1])[None, :]
+    ux_c = ux[:, None]
+    uy_c = uy[:, None]
+    denom = ux_c * sy - uy_c * sx
+    ok = np.abs(denom) > 1e-6
+    safe_d = np.where(ok, denom, 1.0)
+    t = (x0 * sy - y0 * sx) / safe_d
+    u = (x0 * uy_c - y0 * ux_c) / safe_d
+    hit = ok & (t >= 0.32) & (t <= min(rmax, 3.10)) & (u >= 0.0) & (u <= 1.0)
+    t_mat = np.where(hit, t, rmax + 1.0)
+    best_seg_r = np.min(t_mat, axis=1).astype(np.float32)
+
+    vl = np.roll(live_m, 1)
+    vr = np.roll(live_m, -1)
+    rl = np.roll(out_r, 1)
+    rr = np.roll(out_r, -1)
+    ghost = vl & vr & (np.minimum(rl, rr) > (best_seg_r + 0.28))
+    fill = (out_m == 0) & (best_seg_r < rmax) & (~ghost)
+    if np.any(fill):
+        out_r = np.where(fill, best_seg_r, out_r)
+        out_m = np.where(fill, 2, out_m).astype(np.uint8)
+    return out_r, out_m
+
+
+def detect_manhattan_u_pocket(h_segs, v_segs, phi_m, recon_r, recon_mask, ux, uy,
+                              max_depth_m=2.55, junction_bias=0.0):
+    """Phat hien NGO CUT CHU U KIN phia truoc truc tiep tu 3 DOAN TUONG THANG VUONG GOC DA NOI:
+      1. Tuong chan ngang phia truoc (`v_seg` tai mx = x_wall <= max_depth_m), bit kin tu tuong phai sang tuong trai.
+      2. Tuong doc ben TRAI (`h_l` tai my_l > 0) VA tuong doc ben PHAI (`h_r` tai my_r < 0) deu noi kin toi sat `x_wall`.
+      3. Khong co tia that nao thoat ra sau 3 vach tuong nay -> CHAC CHAN 100% la hop chu U kin (khong phai cua L!).
+      4. Truoc doan tuong stub (dai >= 0.40m) co 1 CUA RE BEN HONG MO RONG (vd Duong so 2) -> uu tien re vao cua do!
+    """
+    if not h_segs or not v_segs or abs(float(phi_m)) > math.radians(22.0):
+        return None
+    r = np.asarray(recon_r, dtype=np.float32)
+    mk = np.asarray(recon_mask, dtype=np.uint8)
+    live_m = (mk == 1) & (r >= 0.13) & (r <= 3.95)
+    if int(np.sum(live_m)) < 8:
+        return None
+    cos_p = math.cos(phi_m)
+    sin_p = math.sin(phi_m)
+    l_r = r[live_m]
+    l_ux = ux[live_m] * cos_p + uy[live_m] * sin_p
+    l_uy = -ux[live_m] * sin_p + uy[live_m] * cos_p
+    l_mx = l_r * l_ux
+    l_my = l_r * l_uy
+
+    # 1. Tim tuong chan ngang (V-seg) gan nhat phia truoc xe (0.55..max_depth_m) chan ngang tam hanh lang
+    front_cands = [
+        v for v in v_segs
+        if 0.55 <= float(v['c']) <= float(max_depth_m)
+        and float(v['t0']) <= -0.05 and float(v['t1']) >= 0.05
+        and (float(v['t1']) - float(v['t0'])) >= 0.34
+    ]
+    if not front_cands:
+        return None
+    front_cands.sort(key=lambda s: float(s['c']))
+
+    for v_seg in front_cands:
+        x_wall = float(v_seg['c'])
+        vt0 = float(v_seg['t0'])
+        vt1 = float(v_seg['t1'])
+        # Kiem tra khong co tia that nao xuyen sau qua mat tuong chan trong khoang [vt0, vt1]
+        if int(np.sum((l_mx > x_wall + 0.24) & (l_my > vt0 + 0.06) & (l_my < vt1 - 0.06))) >= 2:
+            continue
+
+        # 2. Tim tuong doc ben TRAI (my > +0.16) va ben PHAI (my < -0.16) noi kin toi sat x_wall
+        left_cands = [
+            h for h in h_segs
+            if 0.16 <= float(h['c']) <= 0.58
+            and float(h['t1']) >= x_wall - 0.24
+            and float(h['t0']) <= x_wall - 0.36
+        ]
+        right_cands = [
+            h for h in h_segs
+            if -0.58 <= float(h['c']) <= -0.16
+            and float(h['t1']) >= x_wall - 0.24
+            and float(h['t0']) <= x_wall - 0.36
+        ]
+        if not left_cands or not right_cands:
+            continue
+
+        # Chon vach trai/phai gan tam hanh lang nhat va hop ly ve be rong (0.38..0.92m)
+        best_pair = None
+        for hl in left_cands:
+            cl = float(hl['c'])
+            for hr in right_cands:
+                cr = float(hr['c'])
+                wid = cl - cr
+                if not (0.38 <= wid <= 0.92):
+                    continue
+                # Ca 2 goc 90 deg cua tuong chan phia truoc PHAI bit kin tu tuong phai sang tuong trai!
+                if vt0 > cr + 0.18 or vt1 < cl - 0.18:
+                    continue
+                # Khong co tia that XUYEN QUA tuong trai/phai (tinh tai diem cat y=cl/cr, khong nham tia cua re!)
+                xl_chk = max(0.10, float(hl['t0'])) + 0.06
+                xr_chk = max(0.10, float(hr['t0'])) + 0.06
+                up_m = l_uy > 0.12
+                xc_l = np.where(up_m, cl * l_ux / np.where(up_m, l_uy, 1.0), -99.0)
+                if int(np.sum(up_m & (xc_l >= xl_chk) & (xc_l <= x_wall + 0.22) & (l_my > cl + 0.18))) >= 2:
+                    continue
+                dn_m = l_uy < -0.12
+                xc_r = np.where(dn_m, cr * l_ux / np.where(dn_m, l_uy, -1.0), -99.0)
+                if int(np.sum(dn_m & (xc_r >= xr_chk) & (xc_r <= x_wall + 0.22) & (l_my < cr - 0.18))) >= 2:
+                    continue
+                # Khong co tia that xuyen qua giua 2 tuong sau x_wall (tranh hop nho/cot le!)
+                fwd_m = l_ux > 0.15
+                yc_f = np.where(fwd_m, x_wall * l_uy / np.where(fwd_m, l_ux, 1.0), 99.0)
+                if int(np.sum(fwd_m & (yc_f > cr + 0.08) & (yc_f < cl - 0.08) & (l_mx > x_wall + 0.22))) >= 2:
+                    continue
+                best_pair = (hl, hr)
+                break
+            if best_pair is not None:
+                break
+        if best_pair is None:
+            continue
+
+        hl, hr = best_pair
+        cl = float(hl['c'])
+        cr = float(hr['c'])
+
+        # 3. Kiem tra cua re mo ben TRAI (+1) hoac PHAI (-1) NAM TRUOC doan tuong stub cua hop chu U!
+        #    Bat buoc doan tuong stub sau cua re dai >= 0.40m -> loai bo 100% goc cua L binh thuong!
+        open_sides = {}
+        for sign, h_side, c_abs in ((1, hl, cl), (-1, hr, -cr)):
+            x_stub = float(h_side['t0'])
+            stub_len = x_wall - x_stub
+            if stub_len < 0.40 or x_stub < -0.05 or x_stub > 1.45:
+                continue
+            # Tim cac tia nhin sau ra cua mo ben `sign` o truoc `x_stub` (cho ca tia live & tia map co dinh)
+            all_open_m = ((mk == 1) | (mk == 3) | (mk == 0)) & (r >= 0.13)
+            ar_o = r[all_open_m]
+            aux_o = ux[all_open_m] * cos_p + uy[all_open_m] * sin_p
+            auy_o = -ux[all_open_m] * sin_p + uy[all_open_m] * cos_p
+            amy_o = ar_o * auy_o
+            side_ray = (sign * auy_o) > 0.22
+            if not np.any(side_ray):
+                continue
+            x_cross = np.where(side_ray, c_abs * aux_o / np.where(side_ray, sign * auy_o, 1.0), -99.0)
+            deep_open = side_ray & ((sign * amy_o) >= 0.72) & (x_cross >= -0.22) & (x_cross <= x_stub + 0.06)
+            # Xac nhan them bang it nhat 3 tia do THAT (live) sau >= 0.68m de khong bao gia do mat tia!
+            live_side = (sign * l_uy) > 0.22
+            xc_lv = np.where(live_side, c_abs * l_ux / np.where(live_side, sign * l_uy, 1.0), -99.0)
+            n_live_open = int(np.sum(live_side & ((sign * l_my) >= 0.68) & (xc_lv >= -0.22) & (xc_lv <= x_stub + 0.06)))
+            if int(np.sum(deep_open)) < 4 or n_live_open < 3:
+                continue
+            xs_o = x_cross[deep_open]
+            x_lo = float(np.min(xs_o))
+            x_hi = float(np.max(xs_o))
+            o_wid = x_hi - x_lo
+            o_dep = float(np.max(sign * amy_o[deep_open]))
+            if (o_wid >= 0.14 or n_live_open >= 6) and x_lo <= 0.78:
+                open_sides[sign] = (x_lo, x_hi, x_stub, o_dep)
+
+        if not open_sides:
+            continue
+        if 1 in open_sides and -1 in open_sides:
+            l_sc = open_sides[1][3] + 0.35 * float(junction_bias)
+            r_sc = open_sides[-1][3] - 0.35 * float(junction_bias)
+            turn_side = 1 if l_sc >= r_sc else -1
+        else:
+            turn_side = 1 if 1 in open_sides else -1
+        x_lo, x_hi, x_stub, _dep = open_sides[turn_side]
+        return {
+            'turn_side': turn_side,
+            'x_lo': x_lo,
+            'x_hi': x_hi,
+            'x_mouth': x_stub,
+            'x_wall': x_wall,
+            'u_segs': [
+                (hl['x0'], hl['y0'], hl['x1'], hl['y1']),
+                (hr['x0'], hr['y0'], hr['x1'], hr['y1']),
+                (v_seg['x0'], v_seg['y0'], v_seg['x1'], v_seg['y1']),
+            ],
+        }
+    return None
+
+
 class PersistentOccupancyMap(object):
     """Ban do luoi chiem dung cuc bo co dinh diem (Sub-cell Log-Odds Occupancy Grid, ~0.3ms NumPy).
 
@@ -687,7 +1027,8 @@ class LidarGapNavigator(object):
             'deadend_lookahead_m': 2.55, # tam nhin truoc ngo cut phia truoc (m)
             'deadend_confirm_frames': 2.0, # so scan lien tiep xac nhan de chong khe gia / khuc cua gia
             'use_adaptive_speed': 1.0,   # 1 = thang chac chan chay nhanh, sap cua/chua chac chay cham de quet
-            'use_temporal_map': 1.0,     # 1 = hop nhat ban quet 1.5s chong mat tia goc liec/rung sector Formex
+            'use_temporal_map': 1.0,     # 1 = hop nhat ban quet 20s chong mat tia goc liec/rung sector Formex
+            'use_manhattan_lines': 1.0,  # 1 = noi doan thang vuong goc 0/90 deg tu cac cham LiDAR + nhan ngo cut chu U 3 mat
             'use_corridor_centering': 1.0, # 1 = bam tam hanh lang theo 2 tuong vuong goc (+-50..125 deg)
             'use_dwa_critic': 1.0,       # 1 = mo phong cung Ackermann DWA 0.6s chong quet goc/vat can
         }
@@ -733,6 +1074,10 @@ class LidarGapNavigator(object):
         self.last_target_deg = 0.0
         self.last_recon_r = None
         self.last_recon_mask = None
+        self.last_manhattan_segs = []
+        self.last_u_pocket_segs = []
+        self._u_line_hits = 0
+        self._u_line_side = 0
         self._scan_hist = []
         self.event_log = []
         # Bo nho Diem Neo Nga Ba (Junction Anchor) + Dau vet (Breadcrumbs) + Tuong Ao (Virtual Walls)
@@ -1996,6 +2341,29 @@ class LidarGapNavigator(object):
 
         recon_valid = (recon_mask > 0).astype(np.uint8)
         real_mask = (recon_mask == 1) | (recon_mask == 3)
+        ang_deg, ux, uy = _get_unit_rays(len(recon_r))
+
+        # 0c. Noi cac doan tuong thang vuong goc 0/90 deg (Manhattan) tu cham LiDAR + Map co dinh!
+        h_segs_m, v_segs_m, phi_m = [], [], 0.0
+        self.last_manhattan_segs = []
+        self.last_u_pocket_segs = []
+        if float(self.params.get('use_manhattan_lines', 1.0)) >= 0.5:
+            phi_est, coh_est = self.scan_matcher._estimate_wall_angle_mod90(recon_r, recon_mask)
+            phi_m = float(phi_est) if (phi_est is not None and coh_est >= 0.45) else 0.0
+            h_segs_m, v_segs_m, phi_m = extract_manhattan_wall_segments(
+                recon_r, recon_mask, ang_deg, ux, uy, phi_m=phi_m, max_range_m=min(rmax, 3.10)
+            )
+            self.last_manhattan_segs = [
+                (s['x0'], s['y0'], s['x1'], s['y1'], s['axis'])
+                for s in (h_segs_m + v_segs_m)
+            ]
+            # Chieu cac doan tuong thang Manhattan len bin mat tia goc liec de lam muot tuong!
+            recon_r, recon_mask = project_manhattan_walls_to_scan(
+                recon_r, recon_mask, h_segs_m, v_segs_m, ux, uy, max_range_m=rmax
+            )
+            recon_valid = (recon_mask > 0).astype(np.uint8)
+            real_mask = (recon_mask == 1) | (recon_mask == 3)
+
         self.last_recon_r = recon_r
         self.last_recon_mask = recon_mask
         self._dwa_intervened = False
@@ -2013,7 +2381,6 @@ class LidarGapNavigator(object):
         min_l = st['min_left_m']
         min_r = st['min_right_m']
         min_b = st['min_back_m']
-        ang_deg, ux, uy = _get_unit_rays(len(recon_r))
         wide_l, wide_r, min_fn, min_fl, min_fr, min_rl, min_rr, bumper_hit = self._wide_clearance(
             recon_r, ang_deg, ux, uy
         )
@@ -2307,7 +2674,7 @@ class LidarGapNavigator(object):
             if min_fn <= rev_trig or bumper_hit:
                 if aligned:
                     self._bt_wall_hits += 1
-                if self._bt_wall_hits >= 2 and min_l < 0.48 and min_r < 0.48 and min_b > 0.34:
+                if self._bt_wall_hits >= 2 and phys_gap < 0.68 and min_l < 0.48 and min_r < 0.48 and min_b > 0.34:
                     if self._begin_anchor_backtrack(sim_t, min_fn, phys_gap):
                         self._bt_wall_hits = 0
                         return _pack_out(self.mode, 0.0, -0.18)
@@ -2355,9 +2722,50 @@ class LidarGapNavigator(object):
                 self._prev_steer, self._prev_thr = st_out, thr_out
                 return _pack_out('BRANCH_TURN', st_out, thr_out, math.degrees(yaw_err))
 
-        # 1c. Phan tich 3 huong (Thang / Trai / Phai): phat hien 'cua gia' ben hong & ngo cut kin phia truoc!
+        # 1c. Nhan dien NGO CUT CHU U KIN phia truoc bang 3 DOAN TUONG THANG VUONG GOC DA NOI (Manhattan)
+        #     (chi bat khi 3 vach tuong thang + 2 goc 90 deg deu kin + co cua re mo truoc doan stub >= 0.40m!)
         early_turn_pre_slow = False
-        if (float(self.params.get('use_deadend_lookahead', 1.0)) >= 0.5
+        if (float(self.params.get('use_manhattan_lines', 1.0)) >= 0.5
+                and self.mode in ('FTG_CRUISE', 'FTG_AVOID', 'ONNX_POLICY')
+                and self._dead_end_cooldown_s <= 0.0
+                and abs(self._prev_steer) <= 0.50):
+            det_u_m = detect_manhattan_u_pocket(
+                h_segs_m, v_segs_m, phi_m, recon_r, recon_mask, ux, uy,
+                max_depth_m=float(self.params.get('deadend_lookahead_m', 2.55)),
+                junction_bias=float(self.params.get('junction_bias', 0.0)),
+            )
+            confirm_m = max(2, int(round(float(self.params.get('deadend_confirm_frames', 2.0)))))
+            if det_u_m is not None:
+                self.last_u_pocket_segs = list(det_u_m['u_segs'])
+                early_turn_pre_slow = True
+                if det_u_m['turn_side'] == self._u_line_side:
+                    self._u_line_hits += 1
+                else:
+                    self._u_line_side = det_u_m['turn_side']
+                    self._u_line_hits = 1
+                if (self._u_line_hits >= confirm_m
+                        and self._early_turn_rem_s <= 0.40
+                        and -0.02 <= det_u_m['x_lo'] <= 0.72):
+                    planted = self._plant_lookahead_virtual_wall(
+                        det_u_m['x_mouth'], sim_t, det_u_m['turn_side'], det_u_m['x_wall']
+                    )
+                    if planted:
+                        recon_nav_r = self._project_virtual_walls(recon_r)
+                    self._early_turn_rem_s = 2.20
+                    self._early_turn_side = int(det_u_m['turn_side'])
+                    self._early_turn_cap_m = max(0.45, min(0.85, float(det_u_m['x_mouth']) + 0.10))
+                    self._early_turn_yaw0 = float(self.est_pose[2])
+                    self.early_turn_count += 1
+                    self._u_line_hits = 0
+                    self._log(sim_t, 'MANHATTAN CHU U KIN (%.2fm, 3 tuong vuong goc) -> UU TIEN RE %s!' % (
+                        det_u_m['x_wall'], 'TRAI' if det_u_m['turn_side'] > 0 else 'PHAI'))
+            else:
+                self._u_line_hits = 0
+        else:
+            self._u_line_hits = 0
+
+        # 1d. (Tuy chon tat mac dinh) Bo doan cua gia 3 huong dang polar cu
+        if (float(self.params.get('use_deadend_lookahead', 0.0)) >= 0.5
                 and self.mode in ('FTG_CRUISE', 'FTG_AVOID', 'ONNX_POLICY')
                 and self._dead_end_cooldown_s <= 0.0
                 and abs(self._prev_steer) <= 0.52):

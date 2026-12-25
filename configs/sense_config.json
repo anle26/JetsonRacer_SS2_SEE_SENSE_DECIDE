@@ -54,6 +54,7 @@
     "deadend_confirm_frames": 2.0,
     "use_adaptive_speed": 1.0,
     "use_temporal_map": 1.0,
+    "use_manhattan_lines": 1.0,
     "use_corridor_centering": 1.0,
     "use_dwa_critic": 1.0,
     "stop_at_loop_end": false
