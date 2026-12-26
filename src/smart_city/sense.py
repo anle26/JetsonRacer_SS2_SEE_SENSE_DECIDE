@@ -263,10 +263,10 @@ def _extract_1d_manhattan_segments(c_arr, t_arr, is_live, live_lux, live_luy, li
                 gap = float(ts[k + 1] - ts[k])
                 t_mid = 0.5 * (float(ts[k]) + float(ts[k + 1]))
                 sin_inc = abs(c_line) / max(0.05, math.hypot(c_line, t_mid))
-                # Vat ly LiDAR Formex: goc chieu gan vuong goc (sin_inc >= 0.42) phan xa rat tot,
-                # khoang trong > 0.34m la CUA MO / HANH LANG 51.5cm (tuyet doi KHONG noi bit ngang duong!).
+                # Vat ly LiDAR Formex: goc chieu gan vuong goc (sin_inc >= 0.42) phan xa rat tot (cham cach 1-3cm),
+                # khoang trong > 0.18m la CUA MO / KHE LUON VAT CAN (tuyet doi KHONG noi bit ngang khe di lot!).
                 # Chi cho phep noi cau dai toi `max_bridge_m` o tuong doc goc liec (sin_inc < 0.42).
-                bridge_lim = 0.34 if sin_inc >= 0.42 else float(max_bridge_m)
+                bridge_lim = 0.18 if sin_inc >= 0.42 else float(max_bridge_m)
                 if gap > bridge_lim:
                     split_here = True
                 elif abs(c_line) < 0.14 and float(ts[k]) < 0.0 < float(ts[k + 1]):
@@ -1032,6 +1032,10 @@ class LidarGapNavigator(object):
             'use_manhattan_lines': 1.0,  # 1 = noi doan thang vuong goc 0/90 deg tu cac cham LiDAR + nhan ngo cut chu U 3 mat
             'use_corridor_centering': 1.0, # 1 = bam tam hanh lang theo 2 tuong vuong goc (+-50..125 deg)
             'use_dwa_critic': 1.0,       # 1 = mo phong cung Ackermann DWA 0.6s chong quet goc/vat can
+            'use_cam_deadend': 1.0,      # 1 = dung Camera phat hien goc cut phia truoc trong nguong -> bo nhanh cut som
+            'cam_deadend_min_dist_m': 0.45, # nguong toi thieu (m) cho Camera goc cut
+            'cam_deadend_max_dist_m': 2.25, # nguong toi da (m): > nguong nay bo qua de KHONG re som tren duong thang dai!
+            'cam_deadend_confirm_hits': 2.0, # so khung hinh lien tiep xac nhan goc cut tu Camera
         }
 
     def update_params(self, updates):
@@ -1113,11 +1117,19 @@ class LidarGapNavigator(object):
         self._early_turn_cap_m = 0.55
         self._early_turn_yaw0 = 0.0
         self.early_turn_count = 0
+        # Hop nhat Camera goc cut (co nguong khoang cach) -> chong vao nhanh cut som
+        self._cam_de_hits = 0
+        self.cam_deadend_triggers = 0
+        self.last_cam_deadend_active = False
         # Bo dieu toc thich nghi theo do chac chan (chay nhanh khi thang ro, cham quet khi sap cua/chua chac)
         self._target_hist = []
         self._speed_state = 'CRUISE'
         self._speed_conf = 0.5
         self._speed_reason = ''
+        # Bo nho chon ben luon vat can (trai/phai) chong dao dong khi vat can nam chinh giua lan
+        self._weave_side = 0
+        self._weave_hold_s = 0.0
+        self._tight_weave = False
         self.scan_matcher.reset()
         self.temporal_map.reset()
 
@@ -1166,7 +1178,8 @@ class LidarGapNavigator(object):
         px = recon_r * ux
         py = recon_r * uy
         bumper_hit = bool(np.any((px > 0.05) & (px < 0.205) & (np.abs(py) < 0.105)))
-        return wide_l, wide_r, min_fn, min_fl, min_fr, min_rl, min_rr, bumper_hit
+        bumper_tight = bool(np.any((px > 0.05) & (px < 0.162) & (np.abs(py) < 0.092)))
+        return wide_l, wide_r, min_fn, min_fl, min_fr, min_rl, min_rr, bumper_hit, bumper_tight
 
     def _project_virtual_walls(self, recon_r):
         """Chieu cac Tuong Ao khoa nhanh cut (`self.virtual_walls`) len mang tia 180 truoc FTG."""
@@ -2066,23 +2079,8 @@ class LidarGapNavigator(object):
             s_out = steer_wall
         return float(np.clip(s_out, -steer_lim, steer_lim))
 
-    def _compute_ftg(self, recon_r, fov_override=None):
-        """Disparity-Extended Follow-the-Gap v2 tren mang tia da tai tao `recon_r`."""
-        n = len(recon_r)
-        ang_deg, _ux, _uy = _get_unit_rays(n)
-        rmax = float(self.params['max_range_m'])
-        r = np.clip(recon_r, 0.05, rmax).astype(np.float32)
-
-        fov = float(fov_override) if fov_override is not None else float(self.params['fov_deg'])
-        in_fov = np.abs(ang_deg) <= fov
-        idx_fov = np.flatnonzero(in_fov)
-        sub_r = r[idx_fov].copy()
-        sub_a = ang_deg[idx_fov]
-        step_rad = math.radians(360.0 / float(n))
-
-        # 1. Disparity extender: phong mep vat can theo ban kinh than xe `bubble_radius_m`
-        disp_th = float(self.params['disparity_thresh_m'])
-        bubble = float(self.params['bubble_radius_m'])
+    def _compute_ftg_single(self, sub_r, sub_a, step_rad, bubble, disp_th, smooth_3=False, side_bias=0.0):
+        """1 luot Disparity-Extended FTG voi ban kinh phong `bubble` va uu tien ben luon `side_bias`."""
         ext_r = sub_r.copy()
         m = len(sub_r)
         for i in range(m - 1):
@@ -2099,17 +2097,23 @@ class LidarGapNavigator(object):
                         beg = max(0, i + 1 - pad_bins)
                         ext_r[beg:i + 1] = np.minimum(ext_r[beg:i + 1], near_d)
 
-        # 2. Lam muot 5-bin de on dinh dinh & cong junction_bias tai nga 3
-        kernel = np.array([0.12, 0.22, 0.32, 0.22, 0.12], dtype=np.float32)
-        smooth_r = np.convolve(np.pad(ext_r, 2, mode='edge'), kernel, mode='valid')
+        if smooth_3:
+            kernel = np.array([0.20, 0.60, 0.20], dtype=np.float32)
+            smooth_r = np.convolve(np.pad(ext_r, 1, mode='edge'), kernel, mode='valid')
+        else:
+            kernel = np.array([0.12, 0.22, 0.32, 0.22, 0.12], dtype=np.float32)
+            smooth_r = np.convolve(np.pad(ext_r, 2, mode='edge'), kernel, mode='valid')
         jb = float(self.params.get('junction_bias', 0.0))
-        # Uu tien nhe tia phia truoc + uu tien trai (+ang) hoac phai (-ang) khi junction_bias != 0
         bias_term = np.where(np.abs(sub_a) > 22.0, 0.18 * jb * np.sign(sub_a), 0.0).astype(np.float32)
+        if abs(float(side_bias)) > 1e-3:
+            # Giu on dinh ben luon (trai + / phai -) khi ne vat can nam giua lan
+            bias_term = bias_term + np.where(
+                np.abs(sub_a) >= 6.0, 0.16 * float(side_bias) * np.sign(sub_a), 0.0
+            ).astype(np.float32)
         score = smooth_r - 0.0018 * np.abs(sub_a) + bias_term
         best_i = int(np.argmax(score))
         peak_r = float(smooth_r[best_i])
 
-        # 3. Can giua khe an toan (plateau center) quanh dinh de cua muot giua hanh lang 51cm
         plat_th = max(0.86 * peak_r, peak_r - 0.24)
         lo = best_i
         while lo > 0 and float(smooth_r[lo - 1]) >= plat_th:
@@ -2121,6 +2125,116 @@ class LidarGapNavigator(object):
         peak_deg = float(sub_a[best_i])
         target_deg = 0.45 * peak_deg + 0.55 * center_deg
         target_dist = float(ext_r[best_i])
+        return target_deg, target_dist
+
+    @staticmethod
+    def _find_cartesian_passable_gap(sub_r, sub_a, min_depth_m=0.95, min_width_m=0.225, side_bias=0.0):
+        """Tim khe di lot THUC TE theo hanh lang song song Descartes (met) quanh tia sau.
+
+        Voi moi tia sau (`sub_r >= min_depth_m`), chieu toan bo diem vat can/tuong gan (`sub_r < min_depth_m`)
+        len he truc doc-ngang cua chinh tia do (`along in [0.06, 1.15]m`) de do dung be rong thong thoang
+        `cl_L + cl_R >= min_width_m` va chon tia co khe giua `min(cl_L, cl_R)` rong nhat!
+        """
+        m = len(sub_r)
+        if m < 5:
+            return None
+        deep_idx = np.flatnonzero(sub_r >= float(min_depth_m))
+        if deep_idx.size < 3:
+            return None
+        ang_rad = np.radians(sub_a).astype(np.float32)
+        cos_a = np.cos(ang_rad)
+        sin_a = np.sin(ang_rad)
+        px = sub_r * cos_a
+        py = sub_r * sin_a
+
+        near_m = (sub_r > 0.08) & (sub_r < float(min_depth_m))
+        if not np.any(near_m):
+            best_i = int(deep_idx[int(np.argmin(np.abs(sub_a[deep_idx])))])
+            return float(sub_a[best_i]), float(sub_r[best_i]), 1.0
+        nx = px[near_m][None, :]  # (1, K)
+        ny = py[near_m][None, :]  # (1, K)
+
+        # Chi xet cac tia nam trong cum >= 3 tia sau lien tiep (tranh 1 tia nhieu don le!)
+        valid_cands = []
+        i = 0
+        while i < deep_idx.size:
+            j = i
+            while j + 1 < deep_idx.size and deep_idx[j + 1] == deep_idx[j] + 1:
+                j += 1
+            if (j - i + 1) >= 3:
+                valid_cands.extend(deep_idx[i:j + 1].tolist())
+            i = j + 1
+        if not valid_cands:
+            return None
+
+        c_idx = np.asarray(valid_cands, dtype=np.int32)
+        c_cos = cos_a[c_idx][:, None]  # (C, 1)
+        c_sin = sin_a[c_idx][:, None]  # (C, 1)
+        along = nx * c_cos + ny * c_sin
+        lat = -nx * c_sin + ny * c_cos
+        in_tube = (along >= 0.06) & (along <= 1.15)
+        cl_l = np.min(np.where(in_tube & (lat >= 0.0), lat, 1.5), axis=1)
+        cl_r = np.min(np.where(in_tube & (lat <= 0.0), -lat, 1.5), axis=1)
+        widths = cl_l + cl_r
+        min_side = np.minimum(cl_l, cl_r)
+        pass_m = (widths >= float(min_width_m)) & (min_side >= 0.045)
+        if not np.any(pass_m):
+            return None
+
+        p_idx = np.flatnonzero(pass_m)
+        c_ang = sub_a[c_idx[p_idx]]
+        c_dep = sub_r[c_idx[p_idx]]
+        c_w = widths[p_idx]
+        c_ms = min_side[p_idx]
+        scores = (
+            3.5 * np.minimum(c_ms, 0.22)
+            + 1.6 * np.minimum(c_w, 0.55)
+            + 0.40 * np.minimum(c_dep, 2.5)
+            - 0.004 * np.abs(c_ang)
+        )
+        if abs(float(side_bias)) > 1e-3:
+            scores = scores + np.where(
+                np.abs(c_ang) >= 3.0, 0.22 * float(side_bias) * np.sign(c_ang), 0.0
+            )
+        bi = int(np.argmax(scores))
+        return float(c_ang[bi]), float(c_dep[bi]), float(c_w[bi])
+
+    def _compute_ftg(self, recon_r, fov_override=None, side_bias=0.0, allow_tight=True):
+        """Disparity-Extended Follow-the-Gap v2 + Dual-Pass Khe Hep Descartes de luon qua vat can trai/phai."""
+        n = len(recon_r)
+        ang_deg, _ux, _uy = _get_unit_rays(n)
+        rmax = float(self.params['max_range_m'])
+        r = np.clip(recon_r, 0.05, rmax).astype(np.float32)
+
+        fov = float(fov_override) if fov_override is not None else float(self.params['fov_deg'])
+        in_fov = np.abs(ang_deg) <= fov
+        idx_fov = np.flatnonzero(in_fov)
+        sub_r = r[idx_fov].copy()
+        sub_a = ang_deg[idx_fov]
+        step_rad = math.radians(360.0 / float(n))
+
+        disp_th = float(self.params['disparity_thresh_m'])
+        bubble = float(self.params['bubble_radius_m'])
+        target_deg, target_dist = self._compute_ftg_single(
+            sub_r, sub_a, step_rad, bubble, disp_th, smooth_3=False, side_bias=side_bias
+        )
+        # Dual-Pass Khe Hep Descartes: khi vat can o giua/sat mep lan khien bong 0.145m bop nghiet khe di lot
+        # (target_dist < 0.95m), thu bong gon 0.102m va tim khe Descartes that su (cl_L + cl_R >= 0.225m)!
+        self._tight_weave = False
+        if allow_tight and target_dist < 0.95 and bubble > 0.105:
+            tight_b = min(bubble, 0.102)
+            t_deg, t_dist = self._compute_ftg_single(
+                sub_r, sub_a, step_rad, tight_b, disp_th, smooth_3=True, side_bias=side_bias
+            )
+            if t_dist >= max(target_dist + 0.30, 1.00):
+                self._tight_weave = True
+                return t_deg, t_dist
+            cart_gap = self._find_cartesian_passable_gap(
+                sub_r, sub_a, min_depth_m=0.95, min_width_m=0.225, side_bias=side_bias
+            )
+            if cart_gap is not None and cart_gap[1] >= max(target_dist + 0.25, 0.98):
+                self._tight_weave = True
+                return cart_gap[0], cart_gap[1]
         return target_deg, target_dist
 
     @staticmethod
@@ -2289,7 +2403,32 @@ class LidarGapNavigator(object):
             return None
         return None
 
-    def step(self, ranges_180, valid_180, dt, sim_t, odom=None, odom_valid=False):
+    def _find_open_side_branches_for_cam(self, recon_nav_r, ang_deg, ux, uy, d_cam, real_mask=None):
+        """Tim cac nhanh re ben hong (+1 trai / -1 phai) dang MO phia truoc vach cut Camera `d_cam`."""
+        rmax = float(self.params['max_range_m'])
+        r = np.clip(recon_nav_r, 0.05, rmax).astype(np.float32)
+        px = r * ux
+        py = r * uy
+        opened = {}
+        for sign in (1, -1):
+            fs = float(sign)
+            side_m = (fs * uy) > 0.28
+            x_cross = np.where(side_m, 0.42 * ux / np.where(side_m, fs * uy, 1.0), -99.0)
+            pen = side_m & ((fs * py) >= 0.68) & (x_cross >= -0.22) & (x_cross <= 1.35)
+            if int(np.sum(pen)) < 2:
+                continue
+            xs = x_cross[pen]
+            x_lo = float(np.min(xs))
+            x_hi = float(np.max(xs))
+            width = x_hi - x_lo
+            depth = float(np.max(fs * py[pen]))
+            # Vach goc cut phai nam SAU mep xa cua cua re (`d_cam >= x_hi + 0.20m`) -> xac nhan phia truoc la nhanh cut!
+            if width >= 0.22 and depth >= 0.78 and x_hi >= 0.06 and float(d_cam) >= (x_hi + 0.20):
+                opened[sign] = (x_lo, x_hi, width, depth)
+        return opened
+
+    def step(self, ranges_180, valid_180, dt, sim_t, odom=None, odom_valid=False,
+             external_stop=False, external_speed_cap=None, external_mode=None, cam_deadend=None):
         dt = max(1e-3, min(0.25, float(dt)))
         rmax = float(self.params['max_range_m'])
         previous_pose = self.est_pose
@@ -2397,7 +2536,7 @@ class LidarGapNavigator(object):
         min_l = st['min_left_m']
         min_r = st['min_right_m']
         min_b = st['min_back_m']
-        wide_l, wide_r, min_fn, min_fl, min_fr, min_rl, min_rr, bumper_hit = self._wide_clearance(
+        wide_l, wide_r, min_fn, min_fl, min_fr, min_rl, min_rr, bumper_hit, bumper_tight = self._wide_clearance(
             recon_r, ang_deg, ux, uy
         )
 
@@ -2440,6 +2579,7 @@ class LidarGapNavigator(object):
                 'dwa_active': bool(self._dwa_intervened),
                 'temporal_pts': int(np.sum(recon_mask == 3)),
                 'pinned_cells': int(self.temporal_map.pinned_count),
+                'cam_deadend_triggers': int(self.cam_deadend_triggers),
             }
 
         if self.loop_completed and float(self.params.get('stop_at_loop_end', 0.0)) >= 0.5:
@@ -2452,6 +2592,15 @@ class LidarGapNavigator(object):
 
         if self.mode == 'CHECKPOINT_BLOCKED':
             return _pack_out(self.mode, 0.0, 0.0)
+
+        # 0d. Cong dung tu Camera (vd Bai 3 DECIDE - DEN DO): giu xe dung yen an toan ma KHONG pha timer lui/ngo cut!
+        if external_stop:
+            self._dead_end_confirm_hits = 0
+            self._prev_steer, self._prev_thr = 0.0, 0.0
+            self._speed_state = 'SCAN_SLOW'
+            self._speed_conf = 1.0
+            self._speed_reason = str(external_mode or 'WAIT_RED')
+            return _pack_out(str(external_mode or 'WAIT_RED'), 0.0, 0.0, 0.0)
 
         if self.mode == 'CHECKPOINT_STOP':
             self._checkpoint_settle_s -= dt
@@ -2601,7 +2750,14 @@ class LidarGapNavigator(object):
                     )
                     rev_steer_use = float(np.clip(2.2 * yaw_err_bt, -steer_lim, steer_lim))
                 else:
-                    early_clear = (self._rev_elapsed >= t_neut + 0.42 and min_f > 0.48)
+                    # Neu dang bi lap lui >= 2 lan truoc vat can -> lui xa them 0.35s de co du goc vong qua vat can!
+                    if len(self._recent_rev_times) >= 2:
+                        rev_dur = max(rev_dur, 1.00)
+                    early_clear = (
+                        len(self._recent_rev_times) < 2
+                        and self._rev_elapsed >= t_neut + 0.42
+                        and min_f > 0.48
+                    )
                     rev_steer_use = self._rev_steer
                 t_end = t_neut + rev_dur
                 if self._rev_elapsed >= t_end or early_clear or (rear_blocked and self._rev_elapsed >= t_neut):
@@ -2782,6 +2938,64 @@ class LidarGapNavigator(object):
         else:
             self._u_line_hits = 0
 
+        # 1c-bis. Hop nhat CAMERA GOC CUT (co nguong khoang cach `[min_d, max_d]`):
+        #         Khi Camera nhin thay vach goc cut kin 2 goc TRONG NGUONG VA LiDAR xac nhan co nhanh re mo ben hong
+        #         truoc vach cut -> cam Tuong Ao khoa nhanh thang & re ngay vao nhanh mo (khong di vao duong cut,
+        #         nhung TUYET DOI KHONG doi huong som tren duong thang dai > max_d hoac khi chua co nhanh re)!
+        self.last_cam_deadend_active = False
+        cam_de_ok = (
+            float(self.params.get('use_cam_deadend', 1.0)) >= 0.5
+            and cam_deadend is not None
+            and bool(cam_deadend.get('detected', False))
+            and cam_deadend.get('dist_m') is not None
+            and self.mode in ('FTG_CRUISE', 'FTG_AVOID', 'ONNX_POLICY')
+            and self._dead_end_cooldown_s <= 0.0
+            and abs(self._prev_steer) <= 0.52
+        )
+        if cam_de_ok:
+            d_cam = float(cam_deadend['dist_m'])
+            c_min_d = float(self.params.get('cam_deadend_min_dist_m', 0.45))
+            c_max_d = float(self.params.get('cam_deadend_max_dist_m', 2.25))
+            # Kiem tra LiDAR khong phu nhan (tranh bao gia camera khi LiDAR thay duong thang thong sau hon d_cam + 0.55m)
+            fwd_chk = (np.abs(ang_deg) <= 12.0) & real_mask & (recon_r > d_cam + 0.55)
+            lidar_contradicts = int(np.sum(fwd_chk)) >= 4
+            if c_min_d <= d_cam <= c_max_d and not lidar_contradicts:
+                self._cam_de_hits += 1
+                need_c = max(1, int(round(float(self.params.get('cam_deadend_confirm_hits', 2.0)))))
+                if self._cam_de_hits >= need_c:
+                    self.last_cam_deadend_active = True
+                    side_br = self._find_open_side_branches_for_cam(
+                        recon_nav_r, ang_deg, ux, uy, d_cam, real_mask=real_mask
+                    )
+                    ready_br = {s: v for s, v in side_br.items() if -0.08 <= v[0] <= 0.78}
+                    approach_br = {s: v for s, v in side_br.items() if 0.78 < v[0] <= 1.35}
+                    if ready_br and self._early_turn_rem_s <= 0.40:
+                        jb = float(self.params.get('junction_bias', 0.0))
+                        turn_side = max(
+                            ready_br.keys(),
+                            key=lambda s: ready_br[s][3] + 0.35 * jb * float(s),
+                        )
+                        _xlo, xhi_b, _wb, _depb = ready_br[turn_side]
+                        x_mouth = max(0.32, min(d_cam - 0.14, float(xhi_b) + 0.06))
+                        planted = self._plant_lookahead_virtual_wall(x_mouth, sim_t, turn_side, d_cam)
+                        if planted:
+                            recon_nav_r = self._project_virtual_walls(recon_r)
+                        self._early_turn_rem_s = 2.20
+                        self._early_turn_side = int(turn_side)
+                        self._early_turn_cap_m = max(0.45, min(0.85, x_mouth + 0.10))
+                        self._early_turn_yaw0 = float(self.est_pose[2])
+                        self.early_turn_count += 1
+                        self.cam_deadend_triggers += 1
+                        self._cam_de_hits = 0
+                        self._log(sim_t, 'CAM GOC CUT (%.2fm <= nguong %.2fm) -> KHONG DI THANG, RE %s!' % (
+                            d_cam, c_max_d, 'TRAI' if turn_side > 0 else 'PHAI'))
+                    elif approach_br or d_cam <= 1.05:
+                        early_turn_pre_slow = True
+            else:
+                self._cam_de_hits = 0
+        else:
+            self._cam_de_hits = 0
+
         # 1d. (Tuy chon tat mac dinh) Bo doan cua gia 3 huong dang polar cu
         if (float(self.params.get('use_deadend_lookahead', 0.0)) >= 0.5
                 and self.mode in ('FTG_CRUISE', 'FTG_AVOID', 'ONNX_POLICY')
@@ -2847,13 +3061,73 @@ class LidarGapNavigator(object):
             110.0 if (self._early_turn_rem_s > 0.0 or (self.virtual_walls and min_fn_nav < 0.68))
             else float(self.params['fov_deg'])
         )
-        target_deg, target_dist = self._compute_ftg(recon_nav_r, fov_override=nav_fov)
+        # Bo nho ben luon vat can (trai/phai) & pha doi xung SOM tu 1.25m khi vat can nam chinh giua lan!
+        if self._weave_hold_s > 0.0:
+            self._weave_hold_s = max(0.0, self._weave_hold_s - dt)
+            if self._weave_hold_s <= 0.0:
+                self._weave_side = 0
+        px_n = recon_nav_r * ux
+        py_n = recon_nav_r * uy
+        center_obs_m = (px_n > 0.16) & (px_n < 1.28) & (np.abs(py_n) <= 0.13) & real_mask
+        center_obs_d = float(np.min(px_n[center_obs_m])) if np.any(center_obs_m) else 9.9
+        obs_lat_w = 9.9
+        if center_obs_d < 1.25:
+            # Do be rong cum lien tuc cua chinh vat can phia truoc (ngat khi khe >= 0.21m de KHONG gop nham voi tuong ben!)
+            slice_m = (recon_mask >= 1) & (np.abs(px_n - center_obs_d) <= 0.14) & (np.abs(py_n) <= 0.45)
+            if int(np.sum(slice_m)) >= 2:
+                ys_s = np.sort(py_n[slice_m])
+                seed_i = int(np.argmin(np.abs(ys_s)))
+                lo_i = seed_i
+                while lo_i > 0 and (float(ys_s[lo_i]) - float(ys_s[lo_i - 1])) < 0.21:
+                    lo_i -= 1
+                hi_i = seed_i
+                while hi_i + 1 < ys_s.size and (float(ys_s[hi_i + 1]) - float(ys_s[hi_i])) < 0.21:
+                    hi_i += 1
+                obs_lat_w = float(ys_s[hi_i] - ys_s[lo_i])
+            else:
+                obs_lat_w = 0.0
+        m_fl_w = (ang_deg >= 8.0) & (ang_deg <= 30.0)
+        m_fr_w = (ang_deg <= -8.0) & (ang_deg >= -30.0)
+        side_open_l = float(np.percentile(recon_nav_r[m_fl_w], 80)) if np.any(m_fl_w) else 0.0
+        side_open_r = float(np.percentile(recon_nav_r[m_fr_w], 80)) if np.any(m_fr_w) else 0.0
+        passable_obs_ahead = (
+            center_obs_d < 1.25
+            and obs_lat_w <= 0.32
+            and max(side_open_l, side_open_r) >= max(center_obs_d + 0.35, 1.15)
+            and (min_l + min_r) <= 0.90
+        )
+        if passable_obs_ahead:
+            if self._weave_side == 0:
+                # Chon ben rong/sau hon ngay tu xa 1.2m (neu can bang nhau -> uu tien nhat quan 1 ben!)
+                self._weave_side = 1 if (side_open_l + 0.08 >= side_open_r) else -1
+            self._weave_hold_s = max(self._weave_hold_s, 1.35)
+        obs_in_tube = bool(passable_obs_ahead)
+        weave_bias = (
+            (1.35 * float(self._weave_side))
+            if ((obs_in_tube or self._weave_hold_s > 0.0) and self._weave_side != 0)
+            else 0.0
+        )
+        target_deg, target_dist = self._compute_ftg(
+            recon_nav_r, fov_override=nav_fov, side_bias=weave_bias,
+            allow_tight=bool(passable_obs_ahead or self._weave_hold_s > 0.0),
+        )
+        tight_weave = bool(self._tight_weave)
+        if (obs_in_tube or tight_weave) and target_dist >= 0.90:
+            if self._weave_side == 0 and abs(target_deg) >= 5.0:
+                self._weave_side = 1 if target_deg > 0.0 else -1
+                self._weave_hold_s = 1.35
+            elif self._weave_side != 0 and ((target_deg * self._weave_side) > 0.0 or tight_weave):
+                self._weave_hold_s = max(self._weave_hold_s, 0.75)
+        elif center_obs_d > 1.35 and min_fn_nav > 1.15 and abs(target_deg) < 12.0:
+            self._weave_hold_s = min(self._weave_hold_s, 0.15)
         self.last_target_deg = target_deg
 
         # 2. Kich hoat LUI / LUI BAM DIEM NEO NGA BA:
         #    Chi phan loai la NGO CUT / VAT CAN KIN khi khe vat ly phia truoc THUC SU BIT KIN (`phys_gap < 0.56m`),
         #    tranh bao dong gia khi cua vao nhanh mo (nhu cross1 co phys_gap ~1.6m)!
-        if min_fn <= rev_trig or bumper_hit or true_blocked_ahead:
+        eff_rev_trig = min(rev_trig, 0.19) if ((tight_weave or self._weave_hold_s > 0.0) and target_dist >= 0.65) else rev_trig
+        eff_bumper = bumper_tight if ((tight_weave or self._weave_hold_s > 0.0) and min_fn > 0.24) else bumper_hit
+        if min_fn <= eff_rev_trig or eff_bumper or true_blocked_ahead:
             self._recent_rev_times = [t for t in self._recent_rev_times if (sim_t - t) <= 7.0]
             self._recent_rev_times.append(float(sim_t))
             is_dead_end = bool(
@@ -2971,6 +3245,8 @@ class LidarGapNavigator(object):
                 and float(self.params.get('use_corridor_centering', 1.0)) >= 0.5
                 and self._early_turn_rem_s <= 0.0
                 and self._commit_rem_s <= 0.0
+                and not tight_weave
+                and self._weave_hold_s <= 0.0
                 and min_fn_nav > 0.72
                 and abs(target_deg) < 26.0):
             corr_st, corr_q = self._compute_corridor_centering(recon_r, real_mask, ang_deg, ux, uy)
@@ -2987,6 +3263,10 @@ class LidarGapNavigator(object):
             # Khi dung ONNX: giu hang rao an toan cuc gan tuong (< 0.17m) de khong pha duong lai muot cua mang
             wk_eff = min(wk, 0.175)
             wg_eff = 0.42
+        elif tight_weave or self._weave_hold_s > 0.0:
+            # Khi dang luon qua khe hep ben canh vat can: giam nhe wall_keep de vua lot khe vua can song song
+            wk_eff = min(wk, 0.165)
+            wg_eff = 0.38
         else:
             wk_eff, wg_eff = wk, wg
         if eff_l < wk_eff and eff_l < eff_r:
@@ -3028,9 +3308,20 @@ class LidarGapNavigator(object):
             self._speed_reason = 'LEGACY'
 
         # 5b. Bo phe binh an toan Ackermann DWA (rollout 0.6s) -> chong quet goc cua/vat can/chan khung sat!
+        if tight_weave:
+            thr = min(thr, float(self.params.get('v_scan', 0.14)))
+            self._speed_state = 'TURN'
+            self._speed_reason = 'LUON KHE HEP'
+        if external_speed_cap is not None and thr > 0.0:
+            cap_v = max(0.0, float(external_speed_cap))
+            if thr > cap_v:
+                thr = cap_v
+                self._speed_state = 'SCAN_SLOW'
+                if external_mode:
+                    self._speed_reason = str(external_mode)
         if (float(self.params.get('use_dwa_critic', 1.0)) >= 0.5
                 and self._commit_rem_s <= 0.0
-                and (min_f < 1.05 or min(eff_l, eff_r) < 0.26)):
+                and (min_f < 1.05 or min(eff_l, eff_r) < 0.26 or tight_weave)):
             steer, thr, self._dwa_intervened = self._apply_ackermann_dwa(
                 steer, thr, recon_nav_r, recon_r, real_mask, steer_lim
             )

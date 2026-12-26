@@ -250,10 +250,11 @@ def test_unified_two_tab_ui():
         widgets_mod=_FakeWidgetsMod,
     )
     try:
-        # 1. Kiem tra 2 Tab: Tab 0 = Bai 1 SEE, Tab 1 = Bai 2 SENSE + dong bo Hybrid v3 / Manhattan
+        # 1. Kiem tra 3 Tab: Tab 0 = Bai 1 SEE, Tab 1 = Bai 2 SENSE (Hybrid v3 / Manhattan), Tab 2 = Bai 3 DECIDE
         assert hub.tabs.selected_index == 0
-        assert 'SEE' in hub.tabs.titles[0] and 'SENSE' in hub.tabs.titles[1]
+        assert 'SEE' in hub.tabs.titles[0] and 'SENSE' in hub.tabs.titles[1] and 'DECIDE' in hub.tabs.titles[2]
         assert hub.sense_ui.shared_driver is hub.see_ui.engine.driver
+        assert hub.decide_ui.shared_engine is hub.see_ui.engine
         assert hub.sense_ui.chk_manhattan.value is True
         assert hub.sense_ui.nav.params['use_manhattan_lines'] == 1.0
         assert abs(hub.sense_ui.nav.params['avoid_dist_m'] - 0.78) < 1e-6
@@ -269,23 +270,23 @@ def test_unified_two_tab_ui():
         assert hub.tabs.selected_index == 1
         assert hub.see_ui.is_armed is False, 'Chuyen sang Tab 2 phai tu dong DISARM Tab 1!'
 
-        # 3. Mo LiDAR o Tab 2 (synthetic) + chay tu hanh + chuyen nguoc ve Tab 1 -> PHAI tu dong DISARM Tab 2!
+        # 3. Mo LiDAR o Tab 2 (synthetic) + chay tu hanh + chuyen sang Tab 3 DECIDE -> PHAI tu dong DISARM Tab 2!
         hub.sense_ui.chk_run_bag.value = False
         hub.sense_ui._on_open_lidar()
         hub.sense_ui._on_start_auto()
         time.sleep(0.35)
         assert hub.sense_ui.is_armed is True
-        hub.switch_tab(0)
-        assert hub.sense_ui.is_armed is False, 'Chuyen ve Tab 1 phai tu dong DISARM Tab 2!'
+        hub.switch_tab(2)
+        assert hub.sense_ui.is_armed is False, 'Chuyen sang Tab 3 phai tu dong DISARM Tab 2!'
 
-        # 4. Global E-STOP tat dong thoi ca 2 Tab
+        # 4. Global E-STOP tat dong thoi ca 3 Tab
         hub.see_ui.engine.arm()
         hub.sense_ui._on_start_auto()
         hub._on_global_estop()
-        assert hub.see_ui.is_armed is False and hub.sense_ui.is_armed is False
+        assert hub.see_ui.is_armed is False and hub.sense_ui.is_armed is False and hub.decide_ui.is_armed is False
     finally:
         hub.close()
-    print('[OK] test_unified_two_tab_ui (Tab 1 SEE <-> Tab 2 SENSE interlock + Global E-STOP)')
+    print('[OK] test_unified_two_tab_ui (Tab 1 SEE <-> Tab 2 SENSE <-> Tab 3 DECIDE interlock + Global E-STOP)')
 
 
 def test_auto_scan_cadence_with_slow_radar_and_scan_loss():

@@ -18,6 +18,7 @@ import time
 
 import cv2
 
+from .decide_ui import DecideLidarCamUI
 from .runner import SmartCityEngine
 from .sense_ui import SenseLidarUI
 
@@ -287,9 +288,9 @@ def _detect_power_badge():
 
 
 class SmartCityHubUI(object):
-    """Giao dien thi dau hop nhat 2 Tab: Tab 1 (Bai 1 - SEE) | Tab 2 (Bai 2 - SENSE).
+    """Giao dien thi dau hop nhat 3 Tab: Tab 1 (SEE) | Tab 2 (SENSE) | Tab 3 (DECIDE).
 
-    Khi chuyen Tab: tu dong cat ga / DISARM Tab cu de 2 bai KHONG bao gio tranh chap xe!
+    Khi chuyen Tab: tu dong cat ga / DISARM Tab cu de cac bai KHONG bao gio tranh chap xe!
     """
 
     def __init__(self, driver_kind='nvidia', source_kind='csi', video_path=None,
@@ -312,6 +313,14 @@ class SmartCityHubUI(object):
             vehicle_id=vehicle_id,
             widgets_mod=widgets_mod,
         )
+        self.decide_ui = DecideLidarCamUI(
+            shared_engine=self.see_ui.engine,
+            lidar_source=lidar_source,
+            drive_mode='nvidia_shared' if sense_drive_mode != 'dryrun' else 'dryrun',
+            source_kind=source_kind,
+            video_path=video_path,
+            widgets_mod=widgets_mod,
+        )
         self.engine = self.see_ui.engine  # Giu tuong thich nguoc neu notebook truy cap ui.engine
 
         w = self._w
@@ -324,9 +333,10 @@ class SmartCityHubUI(object):
         )
         self.btn_global_estop.on_click(self._on_global_estop)
 
-        self.tabs = w.Tab(children=[self.see_ui.root, self.sense_ui.root])
+        self.tabs = w.Tab(children=[self.see_ui.root, self.sense_ui.root, self.decide_ui.root])
         self.tabs.set_title(0, 'Bai 1: SEE (Camera + Bien bao)')
         self.tabs.set_title(1, 'Bai 2: SENSE (Thuan LiDAR 2D)')
+        self.tabs.set_title(2, 'Bai 3: DECIDE (LiDAR + Cam Den)')
         self.tabs.selected_index = int(default_tab)
         self.tabs.observe(self._on_tab_change, names='selected_index')
 
@@ -337,8 +347,13 @@ class SmartCityHubUI(object):
         self.root = w.VBox([top_bar, self.tabs])
 
     def _format_header(self, idx):
-        name = 'TAB 1: BAI 1 — SEE (Camera + Bien bao)' if int(idx) == 0 else 'TAB 2: BAI 2 — SENSE (Thuan LiDAR 2D)'
-        col = '#0369a1' if int(idx) == 0 else '#7c2d12'
+        i = int(idx)
+        if i == 0:
+            name, col = 'TAB 1: BAI 1 — SEE (Camera + Bien bao)', '#0369a1'
+        elif i == 1:
+            name, col = 'TAB 2: BAI 2 — SENSE (Thuan LiDAR 2D)', '#7c2d12'
+        else:
+            name, col = 'TAB 3: BAI 3 — DECIDE (LiDAR né vật cản + Cam Đèn Xanh/Đỏ)', '#15803d'
         return (
             '<div style="font-size:14px;padding:4px 0;">'
             '<b style="color:%s;">JetRacer Smart City Hub</b> | Dang chon: <b>%s</b> | %s'
@@ -355,11 +370,14 @@ class SmartCityHubUI(object):
             self.see_ui.disarm_safe()
         elif old_idx == 1:
             self.sense_ui.disarm_safe()
+        elif old_idx == 2:
+            self.decide_ui.disarm_safe()
         self.header_html.value = self._format_header(new_idx)
 
     def _on_global_estop(self, _btn=None):
         self.see_ui._on_estop()
         self.sense_ui._on_estop()
+        self.decide_ui._on_estop()
 
     def switch_tab(self, idx):
         self.tabs.selected_index = int(idx)
@@ -370,6 +388,10 @@ class SmartCityHubUI(object):
         return self
 
     def close(self):
+        try:
+            self.decide_ui.close()
+        except Exception:
+            pass
         try:
             self.sense_ui.close()
         except Exception:
