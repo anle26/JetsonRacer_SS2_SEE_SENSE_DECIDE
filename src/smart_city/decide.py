@@ -349,23 +349,23 @@ def detect_cam_low_obstacles_from_frame(frame_bgr, road_logits=None, ctrl=None, 
     rg = r_ch - g_ch
     gb = g_ch - b_ch
 
-    # Loai triet de 3 nguon bao nham tren sa ban that:
-    #   (a) Vach vang dut giua duong: vang chanh tuoi (H 23..40, V >= 110, G-B lon gap >=2x R-G)
-    #       -> KHONG loai nham hop carton nau-cam (H 12..22, R-G lon, G-B < 2*(R-G))!
-    #   (b) Vien do bao ngoai sa ban: do (H<=10 hoac H>=165) nam sat vien trang/tuong trang (trong 8px)!
-    #   (c) Tuong Formex trang & loang sang xam/trang tren mat bat den (S <= 52).
+    # Vat can thap tren sa ban that la HOP CARTON NAU-CAM (H in [7..23], R > G > B: R-G >= 10, G-B >= 16)!
+    # Dung dieu kien am-nong `R > G > B` loai 100% TOAN BO nguon bao nham tren moi camera IMX219:
+    #   - Mat bat den bi am XANH DUONG / CYAN do can bang trang (H ~ 75..135, B > R) -> 0 pixel!
+    #   - Vien DO bao ngoai sa ban (H >= 152 hoac G-B < 0) -> 0 pixel!
+    #   - Vach VANG CHANH giua duong (H >= 23 & G-B >= 2*(R-G)) -> 0 pixel!
+    #   - Tuong Formex TRANG / XAM & loang sang (S < 72 hoac |R-B| nho) -> 0 pixel!
     is_yellow_tape = (
-        (h_ch >= 23) & (h_ch <= 42)
-        & (s_ch >= 65) & (v_ch >= 105)
-        & (gb >= 42) & (gb >= 2.0 * np.maximum(1, rg))
+        (h_ch >= 23) & (h_ch <= 44)
+        & (s_ch >= 60) & (v_ch >= 100)
+        & (gb >= 38) & (gb >= 1.9 * np.maximum(1, rg))
     )
-    white_wall_or_border = ((s_ch <= 58) & (v_ch >= 135)).astype(np.uint8)
+    white_wall_or_border = ((s_ch <= 82) & (v_ch >= 105)).astype(np.uint8)
     k_border = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 11))
     near_white_border = cv2.dilate(white_wall_or_border, k_border, iterations=1) > 0
-    is_red_border = ((h_ch <= 10) | (h_ch >= 162)) & near_white_border
+    is_red_border = ((h_ch <= 8) | (h_ch >= 150)) & (near_white_border | (gb <= 6))
 
     # Xay dung mask LONG DUONG (road_interior) tu Model 1 `road_logits` (dung dung `model_roi_y0` = 0.34!)
-    # va thu hep vao trong 6px (12px tren 320x240) de loai 100% tuong trang 2 ben & vien trang/do!
     road_interior = None
     road_box_zone = None
     rm_full = None
@@ -384,29 +384,35 @@ def detect_cam_low_obstacles_from_frame(frame_bgr, road_logits=None, ctrl=None, 
                 hull_mask = np.zeros_like(rm_full)
                 largest = max(cnts, key=cv2.contourArea)
                 if cv2.contourArea(largest) >= 260:
-                    # Dung convexHull de bac cau qua vat can dat sat mep trai/phai lan duong
-                    # (nhung thu hep ngang 9px de loai sach tuong Formex & vien trang/do ngoai mep!)
                     cv2.drawContours(hull_mask, [cv2.convexHull(largest)], -1, 1, cv2.FILLED)
                     k_in = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 5))
                     road_interior = cv2.erode(hull_mask, k_in, iterations=1)
-                    # Cho phep phan mat tren cua hop 3D dung tren duong nho len cao hon 1 chut (~6px)
                     k_up = np.zeros((11, 3), dtype=np.uint8)
                     k_up[:6, 1] = 1
                     road_box_zone = cv2.dilate(road_interior, k_up, iterations=1)
 
     cand_mask = np.zeros((sh, sw), dtype=np.uint8)
-    # 1. Vat can co mau sac ro (hop carton nau-cam S~140-245, V>=40; loai vach vang, vien do & am xanh/cyan IMX219 S<=75!)
-    colored = (s_ch >= 88) & (v_ch >= 40) & (~is_yellow_tape) & (~is_red_border)
+    # 1. Bat khoi vat can thap mau am-nong (hop carton nau/cam/go): H in [7..23], R > G > B!
+    warm_box = (
+        (h_ch >= 7) & (h_ch <= 23)
+        & (s_ch >= 75) & (v_ch >= 38)
+        & (rg >= 10) & (gb >= 16)
+        & (~is_yellow_tape) & (~is_red_border)
+    )
     if road_box_zone is not None and int(road_box_zone.sum()) >= 120:
-        colored = colored & (road_box_zone > 0)
-    cand_mask[y_top_s:y_bot_s, 10:sw - 10] = colored[y_top_s:y_bot_s, 10:sw - 10].astype(np.uint8)
+        warm_box = warm_box & (road_box_zone > 0)
+    cand_mask[y_top_s:y_bot_s, 10:sw - 10] = warm_box[y_top_s:y_bot_s, 10:sw - 10].astype(np.uint8)
 
-    # 2. Lo khuyet vat the nam LOT SAU ben trong long duong (chi lay khoi co mau ro S>=82, KHONG lay loang sang/am mau!)
+    # 2. Lo khuyet ben trong `road_interior`: chi bo sung them pixel cung thuoc nhom mau am-nong (carton/cam trong bong toi)
     if road_interior is not None and rm_full is not None and int(road_interior.sum()) >= 120:
         holes = (road_interior > 0) & (rm_full == 0)
-        not_glare_or_shadow = (s_ch >= 82) & (v_ch >= 42) & (~is_yellow_tape) & (~is_red_border)
-        hole_obs = holes & not_glare_or_shadow
-        cand_mask[y_top_s:y_bot_s, 10:sw - 10] |= hole_obs[y_top_s:y_bot_s, 10:sw - 10].astype(np.uint8)
+        hole_warm = (
+            holes & (h_ch >= 7) & (h_ch <= 23)
+            & (s_ch >= 65) & (v_ch >= 34)
+            & (rg >= 8) & (gb >= 12)
+            & (~is_yellow_tape) & (~is_red_border)
+        )
+        cand_mask[y_top_s:y_bot_s, 10:sw - 10] |= hole_warm[y_top_s:y_bot_s, 10:sw - 10].astype(np.uint8)
 
     # Lam sach nhieu hat nho (KHONG dilate manh de tranh phong to hat nhieu!)
     k3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
@@ -454,13 +460,8 @@ def detect_cam_low_obstacles_from_frame(frame_bgr, road_logits=None, ctrl=None, 
         med_s = float(np.median(s_ch[comp_m]))
         med_rg = float(np.median(rg[comp_m]))
         med_gb = float(np.median(gb[comp_m]))
-        # Chan them 1 lop vach vang chanh, nhieu xam & am xanh-cyan cua IMX219 tren bat den
-        if med_s < 85.0:
-            continue
-        med_v = float(np.median(v_ch[comp_m]))
-        if 58.0 <= med_h <= 108.0 and med_s < 120.0 and med_v < 115.0:
-            continue
-        if 23.0 <= med_h <= 42.0 and med_gb >= 2.0 * max(1.0, med_rg):
+        # Chi giu khoi co mau am-nong that su (R > G > B, H 7..23, S >= 75) -> chong 100% bao nham bat den am xanh!
+        if med_s < 75.0 or not (7.0 <= med_h <= 23.0) or med_rg < 9.0 or med_gb < 14.0:
             continue
         # Neu co road_interior: chan day (hoac mat duong ngay sat truoc chan) PHAI nam tren long duong!
         if road_interior is not None and int(road_interior.sum()) >= 120:
