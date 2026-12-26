@@ -343,40 +343,75 @@ def detect_cam_low_obstacles_from_frame(frame_bgr, road_logits=None, ctrl=None, 
     y_bot_s = sh - 3
 
     # Vung tim vat can: phan duoi mat duong, tranh mep ngoai cuc sat khung hinh
-    cand_mask = np.zeros((sh, sw), dtype=np.uint8)
-    # 1. Vat the co mau sac ro (S >= 78, V >= 48) trong vung lan duong
-    colored = (s_ch >= 78) & (v_ch >= 48)
-    # Loai vach dut vang rat mong/sat phang theo ty le chieu cao o buoc loc CC ben duoi
-    cand_mask[y_top_s:y_bot_s, 10:sw - 10] = colored[y_top_s:y_bot_s, 10:sw - 10].astype(np.uint8)
+    b_ch = small[:, :, 0].astype(np.int16)
+    g_ch = small[:, :, 1].astype(np.int16)
+    r_ch = small[:, :, 2].astype(np.int16)
+    rg = r_ch - g_ch
+    gb = g_ch - b_ch
 
-    # 2. Neu co Model 1 `road_logits` (64x128): bat them cac "lo khuyet" vat can nam LOT TRONG long duong!
+    # Loai triet de 3 nguon bao nham tren sa ban that:
+    #   (a) Vach vang dut giua duong: vang chanh tuoi (H 23..40, V >= 110, G-B lon gap >=2x R-G)
+    #       -> KHONG loai nham hop carton nau-cam (H 12..22, R-G lon, G-B < 2*(R-G))!
+    #   (b) Vien do bao ngoai sa ban: do (H<=10 hoac H>=165) nam sat vien trang/tuong trang (trong 8px)!
+    #   (c) Tuong Formex trang & loang sang xam/trang tren mat bat den (S <= 52).
+    is_yellow_tape = (
+        (h_ch >= 23) & (h_ch <= 42)
+        & (s_ch >= 65) & (v_ch >= 105)
+        & (gb >= 42) & (gb >= 2.0 * np.maximum(1, rg))
+    )
+    white_wall_or_border = ((s_ch <= 58) & (v_ch >= 135)).astype(np.uint8)
+    k_border = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 11))
+    near_white_border = cv2.dilate(white_wall_or_border, k_border, iterations=1) > 0
+    is_red_border = ((h_ch <= 10) | (h_ch >= 162)) & near_white_border
+
+    # Xay dung mask LONG DUONG (road_interior) tu Model 1 `road_logits` (dung dung `model_roi_y0` = 0.34!)
+    # va thu hep vao trong 6px (12px tren 320x240) de loai 100% tuong trang 2 ben & vien trang/do!
+    road_interior = None
+    road_box_zone = None
+    rm_full = None
     if road_logits is not None and road_logits.size > 0:
-        roi_top = float(getattr(ctrl, 'roi_y0', round(h_img * 0.34))) / float(max(1, h_img))
-        y0_s = int(round(roi_top * sh))
-        if y0_s < sh - 4:
+        model_roi_y0 = float(getattr(ctrl, 'model_roi_y0', round(h_img * 0.34)))
+        y0_s = int(round((model_roi_y0 / float(max(1, h_img))) * sh))
+        if 0 <= y0_s < sh - 4:
             rm_full = np.zeros((sh, sw), dtype=np.uint8)
             r_bin = (road_logits > 0.0).astype(np.uint8)
             rm_roi = cv2.resize(r_bin, (sw, sh - y0_s), interpolation=cv2.INTER_NEAREST)
             rm_full[y0_s:, :] = rm_roi
-            # Lap day duong bao ngoai cua long duong de tim cac lo khuyet (vat can thap nam giua duong!)
             k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
             road_filled = cv2.morphologyEx(rm_full, cv2.MORPH_CLOSE, k_close)
             cnts = cv2.findContours(road_filled, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[-2]
             if cnts:
                 hull_mask = np.zeros_like(rm_full)
                 largest = max(cnts, key=cv2.contourArea)
-                if cv2.contourArea(largest) >= 220:
-                    cv2.drawContours(hull_mask, [largest], -1, 1, cv2.FILLED)
-                    holes = (hull_mask > 0) & (rm_full == 0)
-                    # Bo vach ke trang crosswalk mong (V cao, S thap va chieu cao nho)
-                    not_white_stripe = ~((s_ch <= 45) & (v_ch >= 175))
-                    hole_obs = holes & not_white_stripe
-                    cand_mask[y_top_s:y_bot_s, 10:sw - 10] |= hole_obs[y_top_s:y_bot_s, 10:sw - 10].astype(np.uint8)
+                if cv2.contourArea(largest) >= 260:
+                    # Dung convexHull de bac cau qua vat can dat sat mep trai/phai lan duong
+                    # (nhung thu hep ngang 9px de loai sach tuong Formex & vien trang/do ngoai mep!)
+                    cv2.drawContours(hull_mask, [cv2.convexHull(largest)], -1, 1, cv2.FILLED)
+                    k_in = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 5))
+                    road_interior = cv2.erode(hull_mask, k_in, iterations=1)
+                    # Cho phep phan mat tren cua hop 3D dung tren duong nho len cao hon 1 chut (~6px)
+                    k_up = np.zeros((11, 3), dtype=np.uint8)
+                    k_up[:6, 1] = 1
+                    road_box_zone = cv2.dilate(road_interior, k_up, iterations=1)
 
-    # Lam sach nhieu hat nho 1-2px
+    cand_mask = np.zeros((sh, sw), dtype=np.uint8)
+    # 1. Vat can co mau sac ro (hop carton nau-cam S~140-245, V>=40; loai vach vang, vien do & am xanh/cyan IMX219 S<=75!)
+    colored = (s_ch >= 88) & (v_ch >= 40) & (~is_yellow_tape) & (~is_red_border)
+    if road_box_zone is not None and int(road_box_zone.sum()) >= 120:
+        colored = colored & (road_box_zone > 0)
+    cand_mask[y_top_s:y_bot_s, 10:sw - 10] = colored[y_top_s:y_bot_s, 10:sw - 10].astype(np.uint8)
+
+    # 2. Lo khuyet vat the nam LOT SAU ben trong long duong (chi lay khoi co mau ro S>=82, KHONG lay loang sang/am mau!)
+    if road_interior is not None and rm_full is not None and int(road_interior.sum()) >= 120:
+        holes = (road_interior > 0) & (rm_full == 0)
+        not_glare_or_shadow = (s_ch >= 82) & (v_ch >= 42) & (~is_yellow_tape) & (~is_red_border)
+        hole_obs = holes & not_glare_or_shadow
+        cand_mask[y_top_s:y_bot_s, 10:sw - 10] |= hole_obs[y_top_s:y_bot_s, 10:sw - 10].astype(np.uint8)
+
+    # Lam sach nhieu hat nho (KHONG dilate manh de tranh phong to hat nhieu!)
     k3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
     cand_mask = cv2.morphologyEx(cand_mask, cv2.MORPH_OPEN, k3)
-    cand_mask = cv2.dilate(cand_mask, k3, iterations=1)
+    cand_mask = cv2.morphologyEx(cand_mask, cv2.MORPH_CLOSE, k3)
 
     n_cc, lbl, stats, _cent = cv2.connectedComponentsWithStats(cand_mask, connectivity=8)
     if n_cc <= 1:
@@ -402,20 +437,37 @@ def detect_cam_low_obstacles_from_frame(frame_bgr, road_logits=None, ctrl=None, 
     dets = []
     for cid in range(1, n_cc):
         area = int(stats[cid, cv2.CC_STAT_AREA])
-        if area < 14:
+        if area < 26:
             continue
         x0s = int(stats[cid, cv2.CC_STAT_LEFT])
         y0s = int(stats[cid, cv2.CC_STAT_TOP])
         ws = int(stats[cid, cv2.CC_STAT_WIDTH])
         hs = int(stats[cid, cv2.CC_STAT_HEIGHT])
-        # Bo vien ngoai sat mep anh qua mong/dai
-        if ws >= int(sw * 0.72) or hs < 3:
+        # Bo vien ngoai qua rong hoac vach qua mong
+        if ws >= int(sw * 0.78) or hs < 5 or ws < 6:
             continue
-        # Loai vach vang mong nam giua duong (mau vang H in [16..38], rat mong & bet sat duong)
+        fill_ratio = float(area) / float(max(1, ws * hs))
+        if fill_ratio < 0.34:
+            continue
         comp_m = (lbl == cid)
         med_h = float(np.median(h_ch[comp_m]))
-        if 16.0 <= med_h <= 38.0 and hs <= 5 and ws <= 6:
+        med_s = float(np.median(s_ch[comp_m]))
+        med_rg = float(np.median(rg[comp_m]))
+        med_gb = float(np.median(gb[comp_m]))
+        # Chan them 1 lop vach vang chanh, nhieu xam & am xanh-cyan cua IMX219 tren bat den
+        if med_s < 85.0:
             continue
+        med_v = float(np.median(v_ch[comp_m]))
+        if 58.0 <= med_h <= 108.0 and med_s < 120.0 and med_v < 115.0:
+            continue
+        if 23.0 <= med_h <= 42.0 and med_gb >= 2.0 * max(1.0, med_rg):
+            continue
+        # Neu co road_interior: chan day (hoac mat duong ngay sat truoc chan) PHAI nam tren long duong!
+        if road_interior is not None and int(road_interior.sum()) >= 120:
+            y_base = min(sh - 1, y0s + hs - 1)
+            base_sl = road_interior[max(0, y_base - 2):min(sh, y_base + 7), x0s:min(sw, x0s + ws)]
+            if base_sl.size > 0 and float(np.mean(base_sl > 0)) < 0.22:
+                continue
 
         u1 = float(x0s) * sx_full
         v1 = float(y0s) * sy_full
@@ -435,10 +487,10 @@ def detect_cam_low_obstacles_from_frame(frame_bgr, road_logits=None, ctrl=None, 
             w_m = abs(float(g_l[1]) - float(g_r[1]))
         else:
             w_m = max(0.08, (u2 - u1) * xm / max(1.0, fx_full))
-        # Chi lay vat can thuc te (be rong 4cm..44cm — khong phai tuong hanh lang rong > 45cm!)
-        if not (0.04 <= w_m <= 0.44):
+        # Chi lay vat can thuc te (be rong 5cm..72cm — bat duoc ca 1 hop lan 2 hop carton ghep doi!)
+        if not (0.05 <= w_m <= 0.72):
             continue
-        rad_m = float(np.clip(0.5 * w_m * 1.15, 0.055, 0.24))
+        rad_m = float(np.clip(0.5 * w_m * 1.05, 0.055, 0.24))
         conf = float(np.clip(0.68 + min(0.28, area / 240.0), 0.65, 0.96))
         dets.append({
             'x_m': round(float(xm), 3),
@@ -778,7 +830,7 @@ def compute_optical_bev_drive(wall_dists, wall_angles_rad, virtual_walls_veh=Non
     }
 
 
-def extract_cam_drive_from_lane_ctrl(ctrl, road_logits, bgr=None):
+def extract_cam_drive_from_lane_ctrl(ctrl, road_logits, bgr=None, junction_bias=0.0):
     """Trich xuat `cam_drive` Pure Pursuit truc tiep tu Model 1 `LaneRoadModel` + `SmartCityController` tren Jetson."""
     if ctrl is None or road_logits is None:
         return {'valid': False, 'steer': 0.0, 'target_deg': 0.0, 'road_depth_m': 0.0, 'curvature_deg': 0.0}
@@ -809,6 +861,14 @@ def extract_cam_drive_from_lane_ctrl(ctrl, road_logits, bgr=None):
         gain = float(ctrl.params.get('pp_gain', 1.35))
         slim = float(ctrl.params.get('servo_limit', 0.90))
         cam_steer = float(np.clip((delta / max_w) * gain, -slim, slim))
+        # Uu tien nga re theo thanh truot `junction_bias` (+1 = TRAI -> steer < 0; -1 = PHAI -> steer > 0)
+        jb = float(junction_bias)
+        if abs(jb) > 0.05:
+            want_open = float(openings.get('left', 0.0)) if jb > 0.0 else float(openings.get('right', 0.0))
+            if want_open >= 0.28:
+                fwd_o = float(openings.get('fwd', 0.0))
+                strength = 0.42 if fwd_o < 0.35 else 0.24
+                cam_steer = float(np.clip(cam_steer - jb * strength * min(1.0, want_open / 0.45), -slim, slim))
         # Quy doi fwd_depth (0..240px BEV) sang met (~2.4m max) & do cong
         depth_m = float(np.clip(float(openings.get('fwd_depth', 0.0)) / 95.0, 0.25, 2.50))
         top_dx = (pts[-1][0] - 160.0) * float(ctrl.params.get('scale_x', 0.66))

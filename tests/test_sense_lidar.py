@@ -288,6 +288,11 @@ def test_unified_two_tab_ui():
             time.sleep(0.05)
         assert len(hub.decide_ui.img_cam.value or b'') > 100, 'Tab 3 DECIDE camera JPEG khong hien thi!'
         assert len(hub.decide_ui.img_radar.value or b'') > 100, 'Tab 3 DECIDE radar JPEG khong hien thi!'
+        # Kiem tra thanh truot uu tien nga re `junction_bias` co tren Tab 3 DECIDE va cap nhat xuong nav!
+        hub.decide_ui.nav.update_params({'junction_bias': -0.8})
+        assert abs(hub.decide_ui.nav.lidar_nav.params['junction_bias'] + 0.8) < 1e-6
+        from smart_city.decide_ui import DECIDE_SLIDER_SPECS
+        assert any(s[0] == 'junction_bias' for s in DECIDE_SLIDER_SPECS), 'Thieu slider junction_bias tren Tab 3!'
 
         # 4. Global E-STOP tat dong thoi ca 3 Tab
         hub.see_ui.engine.arm()

@@ -47,6 +47,7 @@ DECIDE_SLIDER_SPECS = (
     ('cam_deadend_max_dist_m', 'NGUONG cam goc cut (m)', 0.80, 3.20, 0.05),
     ('lidar_avoid_trigger_m', 'TAM LiDAR ne vat can (m)', 0.60, 2.00, 0.05),
     ('bubble_radius_m', 'BONG vat can (m)', 0.10, 0.22, 0.005),
+    ('junction_bias', 'UU TIEN nga re (-1P/+1T)', -1.0, 1.0, 0.2),
     ('angle_offset_deg', 'GOC LECH LiDAR (deg)', -180.0, 180.0, 1.0),
 )
 
@@ -395,7 +396,8 @@ class DecideLidarCamUI(object):
                         sh = getattr(self.shared_engine, 'lane_shading', None)
                         lane_bgr = sh.apply(raw) if sh is not None else raw
                         logits = lane_mod.infer(lane_bgr)
-                        cam_drive = extract_cam_drive_from_lane_ctrl(ctrl_mod, logits, lane_bgr)
+                        jb = float(self.nav.lidar_nav.params.get('junction_bias', 0.0))
+                        cam_drive = extract_cam_drive_from_lane_ctrl(ctrl_mod, logits, lane_bgr, junction_bias=jb)
 
                 pre = getattr(self.shared_engine, 'see_pre', None)
                 clean = pre.process(raw) if pre is not None else raw
