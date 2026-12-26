@@ -491,18 +491,35 @@ def detect_cam_low_obstacles_from_frame(frame_bgr, road_logits=None, ctrl=None, 
         # Chi lay vat can thuc te (be rong 5cm..72cm — bat duoc ca 1 hop lan 2 hop carton ghep doi!)
         if not (0.05 <= w_m <= 0.72):
             continue
-        rad_m = float(np.clip(0.5 * w_m * 1.05, 0.055, 0.24))
         conf = float(np.clip(0.68 + min(0.28, area / 240.0), 0.65, 0.96))
-        dets.append({
-            'x_m': round(float(xm), 3),
-            'y_m': round(float(ym), 3),
-            'radius_m': round(rad_m, 3),
-            'w_m': round(w_m, 3),
-            'h_m': 0.06,
-            'bbox': [round(u1, 1), round(v1, 1), round(u2, 1), round(v2, 1)],
-            'label': 'cam_low_obs',
-            'conf': round(conf, 3),
-        })
+        # `_unproject_ground(uc, v2)` la MAT TRUOC (front edge) cua hop, KHONG phai tam!
+        # Neu ghep 2 hop carton rong (>0.24m), tach thanh 2-3 khoi nho doc theo [y_right..y_left]
+        # va lui tam ve sau +0.075m de khong bao gio tao hinh cau khong lo che mat khe ne ben canh
+        # va khong loi ra truoc 25cm gay `DEAD_END_ESCAPE` gia!
+        y_l_edge = float(g_l[1]) if g_l is not None else (ym + 0.5 * w_m)
+        y_r_edge = float(g_r[1]) if g_r is not None else (ym - 0.5 * w_m)
+        if y_l_edge < y_r_edge:
+            y_l_edge, y_r_edge = y_r_edge, y_l_edge
+        n_sub = 1 if w_m <= 0.24 else (2 if w_m <= 0.48 else 3)
+        sub_w = w_m / float(n_sub)
+        sub_rad = float(np.clip(0.5 * sub_w * 1.02, 0.055, 0.115))
+        x_center = float(xm) + min(0.085, max(0.055, sub_rad))
+        for k_s in range(n_sub):
+            yk = y_r_edge + (k_s + 0.5) * sub_w
+            u_s1 = u1 + (u2 - u1) * (float(k_s) / float(n_sub))
+            u_s2 = u1 + (u2 - u1) * (float(k_s + 1) / float(n_sub))
+            dets.append({
+                'x_m': round(x_center, 3),
+                'x_front_m': round(float(xm), 3),
+                'y_m': round(float(yk), 3),
+                'radius_m': round(sub_rad, 3),
+                'w_m': round(sub_w, 3),
+                'h_m': 0.06,
+                'bbox': [round(u1, 1), round(v1, 1), round(u2, 1), round(v2, 1)],
+                'sub_bbox': [round(u_s1, 1), round(v1, 1), round(u_s2, 1), round(v2, 1)],
+                'label': 'cam_low_obs',
+                'conf': round(conf, 3),
+            })
 
     dets.sort(key=lambda d: d['x_m'])
     return dets[:8]
@@ -557,6 +574,8 @@ class CameraLowObstacleTracker(object):
         max_d = float(self.params.get('cam_low_obs_max_dist_m', 2.25))
 
         # 1. Dong bo cac phat hien moi cua Camera vao bo nho theo toa do `est_pose`
+        #    (khong gop 2 sub-box cung 1 frame vao chung 1 track -> giu tron be rong 2 hop carton ghep doi!)
+        matched_ids = set()
         for d in (cam_low_obs or []):
             xm = float(d.get('x_m', 0.0))
             ym = float(d.get('y_m', 0.0))
@@ -569,12 +588,16 @@ class CameraLowObstacleTracker(object):
 
             best_tr = None
             best_dist = 0.26
+            use_1to1 = bool(d.get('sub_bbox'))
             for tr in self.tracks:
+                if use_1to1 and tr['id'] in matched_ids:
+                    continue
                 dd = math.hypot(wx - tr['wx'], wy - tr['wy'])
                 if dd < best_dist:
                     best_dist = dd
                     best_tr = tr
             if best_tr is not None:
+                matched_ids.add(best_tr['id'])
                 best_tr['wx'] = 0.55 * wx + 0.45 * best_tr['wx']
                 best_tr['wy'] = 0.55 * wy + 0.45 * best_tr['wy']
                 best_tr['r'] = max(best_tr['r'] * 0.90, 0.60 * rm + 0.40 * best_tr['r'])
@@ -582,8 +605,10 @@ class CameraLowObstacleTracker(object):
                 best_tr['hits'] += 1
                 best_tr['conf'] = max(best_tr['conf'], conf)
             else:
+                tid = self._next_id
+                matched_ids.add(tid)
                 self.tracks.append({
-                    'id': self._next_id,
+                    'id': tid,
                     'wx': wx, 'wy': wy, 'r': rm,
                     'last_t': float(sim_t),
                     'hits': 1,
@@ -883,6 +908,9 @@ def extract_cam_drive_from_lane_ctrl(ctrl, road_logits, bgr=None, junction_bias=
             'road_depth_m': round(depth_m, 2),
             'curvature_deg': round(curv_deg, 1),
             'narrow_alley': False,
+            'bev_ego': ego,
+            'bev_pts': pts,
+            'bev_target': tgt,
         }
     except Exception:
         return {'valid': False, 'steer': 0.0, 'target_deg': 0.0, 'road_depth_m': 0.0, 'curvature_deg': 0.0}

@@ -20,6 +20,7 @@ import threading
 import time
 
 import cv2
+import numpy as np
 
 from .camera import LatestFrameGrabber, SyncGrabber, build_source
 from .decide import (
@@ -152,7 +153,7 @@ class DecideLidarCamUI(object):
 
     def _build_widgets(self):
         w = self._w
-        self.img_cam = w.Image(format='jpeg', width=320, height=240)
+        self.img_cam = w.Image(format='jpeg', width=460, height=240)
         self.img_radar = w.Image(format='jpeg', width=260, height=260)
         self.status_html = w.HTML(
             value=(
@@ -407,10 +408,15 @@ class DecideLidarCamUI(object):
                     clean, road_logits=logits, ctrl=ctrl_mod, params=self.nav.low_obs_tracker.params
                 )
 
-                # 3. YOLO SEE (~10 Hz, moi 3 frame) CHI loc den Xanh/Do (15s/15s) -> giu Lane chay 25-30 Hz!
+                # 3. YOLO SEE (~10 Hz, moi 3 frame) CHI loc den Xanh/Do o NUA TREN khung hinh (khong nham vach vang!)
                 if (frame_idx % 3) == 1 or not last_tl_only:
                     dets = self.shared_engine.see_model.detect(clean)
-                    last_tl_only = [d for d in dets if d.get('class_name') in ('tl_red', 'tl_green')]
+                    max_tl_y = float(self.nav.tl_gate.params.get('roi_max_y_frac', 0.62)) * float(clean.shape[0])
+                    last_tl_only = [
+                        d for d in dets
+                        if d.get('class_name') in ('tl_red', 'tl_green')
+                        and float(d.get('cy', 0.0)) <= max_tl_y
+                    ]
                 cam_ms = float(self.shared_engine.see_model.last_infer_ms)
                 now = time.monotonic()
                 cam_dt = max(0.015, min(0.12, now - last_cam_t))
@@ -445,26 +451,60 @@ class DecideLidarCamUI(object):
                 if now - last_ui >= 0.30:
                     last_ui = now
                     vis = clean.copy()
+                    # Ve lop phu mat duong xanh nhat (tu Model 1 Lane) de nhin ro Camera co bat duoc duong khong!
+                    if logits is not None and ctrl_mod is not None:
+                        ry0 = int(getattr(ctrl_mod, 'model_roi_y0', int(round(vis.shape[0] * 0.34))))
+                        rm = cv2.resize((logits > 0.0).astype(np.uint8), (vis.shape[1], vis.shape[0] - ry0), interpolation=cv2.INTER_NEAREST)
+                        roi_v = vis[ry0:, :]
+                        roi_v[rm > 0] = (roi_v[rm > 0].astype(np.float32) * 0.72 + np.array([35, 165, 35], dtype=np.float32) * 0.28).astype(np.uint8)
                     for d in last_tl_only:
                         x1, y1, x2, y2 = [int(round(v)) for v in d['bbox']]
                         col = SEE_COLORS_BGR.get(int(d.get('class_id', 7)), (0, 255, 255))
                         cv2.rectangle(vis, (x1, y1), (x2, y2), col, 2)
                         cv2.putText(vis, '%s %.2f' % (SEE_SHORT.get(int(d.get('class_id', 7)), 'TL'), d['conf']),
                                     (x1, max(12, y1 - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, col, 1)
+                    drawn_bboxes = set()
                     for lo in cam_lo:
-                        lx1, ly1, lx2, ly2 = [int(round(v)) for v in lo['bbox']]
-                        cv2.rectangle(vis, (lx1, ly1), (lx2, ly2), (255, 220, 0), 2)
-                        cv2.putText(vis, 'LOW %.2fm' % float(lo['x_m']),
-                                    (lx1, max(12, ly1 - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 220, 0), 1)
+                        bk = tuple(int(round(v)) for v in lo['bbox'])
+                        if bk not in drawn_bboxes:
+                            drawn_bboxes.add(bk)
+                            lx1, ly1, lx2, ly2 = bk
+                            cv2.rectangle(vis, (lx1, ly1), (lx2, ly2), (255, 220, 0), 2)
+                            cv2.putText(vis, 'LOW %.2fm' % float(lo.get('x_front_m', lo['x_m'])),
+                                        (lx1, max(12, ly1 - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 220, 0), 1)
                     if cam_de and cam_de.get('detected') and cam_de.get('cam_box_px'):
                         bx1, by1, bx2, by2 = [int(round(v)) for v in cam_de['cam_box_px']]
                         dcol = (0, 220, 255) if cam_de.get('in_range') else (140, 140, 140)
                         cv2.rectangle(vis, (bx1, by1), (bx2, by2), dcol, 2)
                         cv2.putText(vis, str(cam_de.get('reason', 'GOC CUT')),
                                     (bx1, max(12, by1 - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.42, dcol, 1)
+                    # Ve mui ten du doan huong lai truc tiep len Camera FPV
+                    st_show = float(lid_out['steer']) if lid_out is not None else (float(cam_drive['steer']) if (cam_drive and cam_drive.get('valid')) else 0.0)
+                    cv2.arrowedLine(vis, (160, 226), (int(round(160 + st_show * 75.0)), 176), (0, 255, 120), 2, tipLength=0.30)
                     cv2.putText(vis, '%s | TL:%s | %.0fms' % (self.nav.arb.owner, self.nav.tl_gate.state, cam_ms),
                                 (6, vis.shape[0] - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (255, 255, 255), 1)
-                    ok, buf = cv2.imencode('.jpg', vis, [int(cv2.IMWRITE_JPEG_QUALITY), 60])
+
+                    # Panel BEV du doan duong (140x240) ngay ben canh Camera -> nhin ro duong tam & diem lookahead!
+                    bev_p = np.full((240, 140, 3), (18, 22, 26), dtype=np.uint8)
+                    if cam_drive and cam_drive.get('bev_ego') is not None:
+                        ego_b = cv2.resize((cam_drive['bev_ego'] > 0).astype(np.uint8), (140, 240), interpolation=cv2.INTER_NEAREST)
+                        bev_p[ego_b > 0] = (35, 115, 45)
+                        pts_b = cam_drive.get('bev_pts') or []
+                        if len(pts_b) >= 2:
+                            arr_p = np.array([[int(round(px * 140.0 / 320.0)), int(round(py))] for px, py in pts_b], dtype=np.int32)
+                            cv2.polylines(bev_p, [arr_p], False, (0, 255, 160), 2, cv2.LINE_AA)
+                        tgt_b = cam_drive.get('bev_target')
+                        if tgt_b is not None:
+                            cv2.circle(bev_p, (int(round(tgt_b[0] * 140.0 / 320.0)), int(round(tgt_b[1]))), 4, (0, 220, 255), -1)
+                        cv2.putText(bev_p, 'BEV %.1fm' % float(cam_drive.get('road_depth_m', 0.0)),
+                                    (6, 16), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (120, 255, 160), 1)
+                        cv2.putText(bev_p, 'st=%+.2f' % float(cam_drive.get('steer', 0.0)),
+                                    (6, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (220, 240, 255), 1)
+                    else:
+                        cv2.putText(bev_p, 'BEV --', (34, 120), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (140, 140, 140), 1)
+                    cv2.line(bev_p, (70, 0), (70, 240), (60, 65, 75), 1)
+                    comb_vis = np.hstack([vis, bev_p])
+                    ok, buf = cv2.imencode('.jpg', comb_vis, [int(cv2.IMWRITE_JPEG_QUALITY), 62])
                     if ok:
                         self.img_cam.value = buf.tobytes()
             except Exception as exc:
@@ -550,6 +590,17 @@ class DecideLidarCamUI(object):
                         '%s | lai=%+.2f ga=%+.2f' % (nav_mode, use_s, use_t),
                     ],
                 )
+                # Ve cac vat can thap (tu Camera) len Radar de nhin ro xe dang thay & ne ben nao!
+                low_draw = list(self.nav.low_obs_tracker.last_veh_obs or [])
+                if not low_draw and cam_lo:
+                    low_draw = [{'lx': float(o['x_m']), 'ly': float(o['y_m']), 'r': float(o['radius_m'])} for o in cam_lo]
+                for lo in low_draw:
+                    px_r = int(round(130 - (float(lo['ly']) / 3.0) * 118.0))
+                    py_r = int(round(130 - (float(lo['lx']) / 3.0) * 118.0))
+                    rr_px = max(4, int(round((float(lo['r']) / 3.0) * 118.0)))
+                    if 0 <= px_r < 260 and 0 <= py_r < 260:
+                        cv2.circle(radar, (px_r, py_r), rr_px, (0, 220, 255), -1)
+                        cv2.circle(radar, (px_r, py_r), rr_px, (255, 255, 255), 1)
                 ok_j, buf_j = cv2.imencode('.jpg', radar, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
                 if ok_j:
                     self.img_radar.value = buf_j.tobytes()
