@@ -66,6 +66,11 @@ DEFAULT_DECIDE_TL_PARAMS = {
     'v_cam_avoid': 0.24,
     'lidar_avoid_trigger_m': 1.25,
     'lidar_avoid_hold_s': 0.38,
+    # Camera phat hien & ne VAT CAN THAP hon mat phang LiDAR (< 15cm) + nho vung mu khi luon qua
+    'use_cam_low_obs': 1.0,
+    'cam_low_obs_max_dist_m': 2.25,
+    'cam_low_obs_pad_m': 0.015,
+    'cam_low_obs_ttl_s': 2.60,
 }
 
 
@@ -297,6 +302,305 @@ def detect_cam_deadend_from_frame(frame_bgr, params=None):
         'cam_box_px': [x1, y1, x2, y2],
         'threshold_m': round(max_d, 2),
     }
+
+
+def detect_cam_low_obstacles_from_frame(frame_bgr, road_logits=None, ctrl=None, params=None):
+    """Phat hien VAT CAN THAP hon LiDAR (< 15cm) nam tren mat duong den tu anh Camera that (< 1.5ms CPU).
+
+    Ket hop 2 nguon tin hieu doc lap de khong bo sot vat can thap du mau sang/toi hay sac mau:
+      1. Vat can co mau sac noi bat tren mat duong den (do/cam/vang khoi/xanh/tim) bang HSV,
+         tu dong loai bo vach ke vang mong giua duong & vien do sat mep ngoai.
+      2. Lo khuyet vat the ben trong mask mat duong `road_logits` (tu Model 1 `LaneRoadModel` neu co),
+         bat duoc ca vat can thap mau xam/trang/den/carton nam tren lan duong!
+    Chieu chan vat can (z=0) sang toa do cuc bo xe `(x_m, y_m, radius_m)` bang hinh hoc pinhole IMX219.
+    """
+    p = dict(DEFAULT_DECIDE_TL_PARAMS)
+    if params:
+        for k, v in params.items():
+            if k in p:
+                p[k] = float(v)
+    if cv2 is None or frame_bgr is None or frame_bgr.size == 0 or float(p.get('use_cam_low_obs', 1.0)) < 0.5:
+        return []
+
+    h_img, w_img = frame_bgr.shape[:2]
+    sw, sh = 160, 120
+    small = cv2.resize(frame_bgr, (sw, sh), interpolation=cv2.INTER_AREA)
+    hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+    h_ch = hsv[:, :, 0]
+    s_ch = hsv[:, :, 1]
+    v_ch = hsv[:, :, 2]
+
+    # Xac dinh vung mat duong duoi chan troi (y_hor ~ 108.5px tren 320x240)
+    y_hor_full = 108.5 * (float(h_img) / 240.0)
+    fx_full = 132.0 * (float(w_img) / 320.0)
+    fy_full = float(p.get('cam_fy_px', 165.0)) * (float(h_img) / 240.0)
+    cam_h = float(p.get('cam_height_m', 0.14))
+    max_d = float(p.get('cam_low_obs_max_dist_m', 2.25))
+    pitch = math.radians(-4.0)
+    cp, sp = math.cos(pitch), math.sin(pitch)
+
+    y_top_s = int(max(44, min(sh - 12, round((y_hor_full + 4.0) * (float(sh) / float(max(1, h_img)))))))
+    y_bot_s = sh - 3
+
+    # Vung tim vat can: phan duoi mat duong, tranh mep ngoai cuc sat khung hinh
+    cand_mask = np.zeros((sh, sw), dtype=np.uint8)
+    # 1. Vat the co mau sac ro (S >= 78, V >= 48) trong vung lan duong
+    colored = (s_ch >= 78) & (v_ch >= 48)
+    # Loai vach dut vang rat mong/sat phang theo ty le chieu cao o buoc loc CC ben duoi
+    cand_mask[y_top_s:y_bot_s, 10:sw - 10] = colored[y_top_s:y_bot_s, 10:sw - 10].astype(np.uint8)
+
+    # 2. Neu co Model 1 `road_logits` (64x128): bat them cac "lo khuyet" vat can nam LOT TRONG long duong!
+    if road_logits is not None and road_logits.size > 0:
+        roi_top = float(getattr(ctrl, 'roi_y0', round(h_img * 0.34))) / float(max(1, h_img))
+        y0_s = int(round(roi_top * sh))
+        if y0_s < sh - 4:
+            rm_full = np.zeros((sh, sw), dtype=np.uint8)
+            r_bin = (road_logits > 0.0).astype(np.uint8)
+            rm_roi = cv2.resize(r_bin, (sw, sh - y0_s), interpolation=cv2.INTER_NEAREST)
+            rm_full[y0_s:, :] = rm_roi
+            # Lap day duong bao ngoai cua long duong de tim cac lo khuyet (vat can thap nam giua duong!)
+            k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+            road_filled = cv2.morphologyEx(rm_full, cv2.MORPH_CLOSE, k_close)
+            cnts = cv2.findContours(road_filled, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[-2]
+            if cnts:
+                hull_mask = np.zeros_like(rm_full)
+                largest = max(cnts, key=cv2.contourArea)
+                if cv2.contourArea(largest) >= 220:
+                    cv2.drawContours(hull_mask, [largest], -1, 1, cv2.FILLED)
+                    holes = (hull_mask > 0) & (rm_full == 0)
+                    # Bo vach ke trang crosswalk mong (V cao, S thap va chieu cao nho)
+                    not_white_stripe = ~((s_ch <= 45) & (v_ch >= 175))
+                    hole_obs = holes & not_white_stripe
+                    cand_mask[y_top_s:y_bot_s, 10:sw - 10] |= hole_obs[y_top_s:y_bot_s, 10:sw - 10].astype(np.uint8)
+
+    # Lam sach nhieu hat nho 1-2px
+    k3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    cand_mask = cv2.morphologyEx(cand_mask, cv2.MORPH_OPEN, k3)
+    cand_mask = cv2.dilate(cand_mask, k3, iterations=1)
+
+    n_cc, lbl, stats, _cent = cv2.connectedComponentsWithStats(cand_mask, connectivity=8)
+    if n_cc <= 1:
+        return []
+
+    sx_full = float(w_img) / float(sw)
+    sy_full = float(h_img) / float(sh)
+
+    def _unproject_ground(u_px, v_px):
+        # Nghich dao cua _proj_3d voi wz = 0 (mat san):
+        # z_rot / x_rot = (h/2 - v) / fy  va  z_rot = -cam_h*cp - xf*sp, x_rot = xf*cp - cam_h*sp
+        tan_el = (0.5 * float(h_img) - float(v_px)) / max(1.0, fy_full)
+        denom = sp + tan_el * cp
+        if denom >= -1e-4:
+            return None
+        xf = cam_h * (tan_el * sp - cp) / denom
+        if xf <= 0.14 or xf > 4.0:
+            return None
+        x_rot = xf * cp - cam_h * sp
+        yl = ((0.5 * float(w_img) - float(u_px)) / max(1.0, fx_full)) * x_rot
+        return xf + 0.10, yl  # +0.10m offset vi tri camera phia truoc tam xe
+
+    dets = []
+    for cid in range(1, n_cc):
+        area = int(stats[cid, cv2.CC_STAT_AREA])
+        if area < 14:
+            continue
+        x0s = int(stats[cid, cv2.CC_STAT_LEFT])
+        y0s = int(stats[cid, cv2.CC_STAT_TOP])
+        ws = int(stats[cid, cv2.CC_STAT_WIDTH])
+        hs = int(stats[cid, cv2.CC_STAT_HEIGHT])
+        # Bo vien ngoai sat mep anh qua mong/dai
+        if ws >= int(sw * 0.72) or hs < 3:
+            continue
+        # Loai vach vang mong nam giua duong (mau vang H in [16..38], rat mong & bet sat duong)
+        comp_m = (lbl == cid)
+        med_h = float(np.median(h_ch[comp_m]))
+        if 16.0 <= med_h <= 38.0 and hs <= 5 and ws <= 6:
+            continue
+
+        u1 = float(x0s) * sx_full
+        v1 = float(y0s) * sy_full
+        u2 = float(x0s + ws) * sx_full
+        v2 = float(y0s + hs) * sy_full
+        uc = 0.5 * (u1 + u2)
+
+        g_c = _unproject_ground(uc, v2)
+        if g_c is None:
+            continue
+        xm, ym = g_c
+        if not (0.20 <= xm <= max_d) or abs(ym) > 0.55:
+            continue
+        g_l = _unproject_ground(u1, v2)
+        g_r = _unproject_ground(u2, v2)
+        if g_l is not None and g_r is not None:
+            w_m = abs(float(g_l[1]) - float(g_r[1]))
+        else:
+            w_m = max(0.08, (u2 - u1) * xm / max(1.0, fx_full))
+        # Chi lay vat can thuc te (be rong 4cm..44cm — khong phai tuong hanh lang rong > 45cm!)
+        if not (0.04 <= w_m <= 0.44):
+            continue
+        rad_m = float(np.clip(0.5 * w_m * 1.15, 0.055, 0.24))
+        conf = float(np.clip(0.68 + min(0.28, area / 240.0), 0.65, 0.96))
+        dets.append({
+            'x_m': round(float(xm), 3),
+            'y_m': round(float(ym), 3),
+            'radius_m': round(rad_m, 3),
+            'w_m': round(w_m, 3),
+            'h_m': 0.06,
+            'bbox': [round(u1, 1), round(v1, 1), round(u2, 1), round(v2, 1)],
+            'label': 'cam_low_obs',
+            'conf': round(conf, 3),
+        })
+
+    dets.sort(key=lambda d: d['x_m'])
+    return dets[:8]
+
+
+class CameraLowObstacleTracker(object):
+    """Bo bam & nho vung mu cho VAT CAN THAP do Camera phat hien -> hop nhat tia ao vao LiDAR 180!
+
+    Tai sao can bo nho vung mu?
+      - Camera phia truoc khong nhin thay vat can thap khi no tien gan < 22cm hoac nam ben hong banh xe.
+      - Khi luu toa do vat can thap theo `est_pose` (tu Scan-Match / Odom) trong ~2.8s, xe VAN thay
+        chinh xac vong tron vat can thap o ben hong cho den khi banh sau vuot qua an toan 100%!
+      - Chieu vat can thap vao mang tia `ranges_180` -> dung chung 100% bo luon khe Descartes,
+        pha doi xung som, va Ackermann DWA chong va cham!
+    """
+
+    def __init__(self, params=None):
+        self.params = dict(DEFAULT_DECIDE_TL_PARAMS)
+        if params:
+            self.update_params(params)
+        self.reset()
+
+    def update_params(self, updates):
+        if not updates:
+            return
+        for k, v in updates.items():
+            if k in self.params:
+                self.params[k] = float(v)
+
+    def reset(self):
+        self.tracks = []  # list of dict: {id, wx, wy, r, last_t, hits, conf}
+        self._next_id = 1
+        self.last_veh_obs = []
+        self.last_injected_rays = 0
+        self.total_detections = 0
+
+    def update_and_fuse(self, cam_low_obs, ranges_180, valid_180, est_pose, sim_t, max_range_m=4.0):
+        """Cap nhat danh sach vat can thap tu Camera va chieu tia ao vao `(ranges_180, valid_180)`."""
+        r_out = np.asarray(ranges_180, dtype=np.float32).copy()
+        v_out = np.asarray(valid_180, dtype=np.uint8).copy()
+        self.last_veh_obs = []
+        self.last_injected_rays = 0
+
+        if float(self.params.get('use_cam_low_obs', 1.0)) < 0.5:
+            self.tracks = []
+            return r_out, v_out, []
+
+        cx, cy, cyaw = float(est_pose[0]), float(est_pose[1]), float(est_pose[2])
+        c_y, s_y = math.cos(cyaw), math.sin(cyaw)
+        pad_m = float(self.params.get('cam_low_obs_pad_m', 0.030))
+        ttl_s = float(self.params.get('cam_low_obs_ttl_s', 2.80))
+        max_d = float(self.params.get('cam_low_obs_max_dist_m', 2.25))
+
+        # 1. Dong bo cac phat hien moi cua Camera vao bo nho theo toa do `est_pose`
+        for d in (cam_low_obs or []):
+            xm = float(d.get('x_m', 0.0))
+            ym = float(d.get('y_m', 0.0))
+            if not (0.14 <= xm <= max_d + 0.25) or abs(ym) > 0.75:
+                continue
+            rm = max(0.05, float(d.get('radius_m', 0.09)))
+            conf = float(d.get('conf', 0.85))
+            wx = cx + xm * c_y - ym * s_y
+            wy = cy + xm * s_y + ym * c_y
+
+            best_tr = None
+            best_dist = 0.26
+            for tr in self.tracks:
+                dd = math.hypot(wx - tr['wx'], wy - tr['wy'])
+                if dd < best_dist:
+                    best_dist = dd
+                    best_tr = tr
+            if best_tr is not None:
+                best_tr['wx'] = 0.55 * wx + 0.45 * best_tr['wx']
+                best_tr['wy'] = 0.55 * wy + 0.45 * best_tr['wy']
+                best_tr['r'] = max(best_tr['r'] * 0.90, 0.60 * rm + 0.40 * best_tr['r'])
+                best_tr['last_t'] = float(sim_t)
+                best_tr['hits'] += 1
+                best_tr['conf'] = max(best_tr['conf'], conf)
+            else:
+                self.tracks.append({
+                    'id': self._next_id,
+                    'wx': wx, 'wy': wy, 'r': rm,
+                    'last_t': float(sim_t),
+                    'hits': 1,
+                    'conf': conf,
+                })
+                self._next_id += 1
+                self.total_detections += 1
+
+        # 2. Loc track het han hoac da vuot xa phia sau duoi xe
+        kept = []
+        active_veh = []
+        for tr in self.tracks:
+            age = float(sim_t) - float(tr['last_t'])
+            if age > ttl_s:
+                continue
+            dx = tr['wx'] - cx
+            dy = tr['wy'] - cy
+            lx = dx * c_y + dy * s_y
+            ly = -dx * s_y + dy * c_y
+            if lx < -0.42 or math.hypot(lx, ly) > 3.20:
+                continue
+            kept.append(tr)
+            # Xac nhan ngay neu o gan <= 1.65m va conf >= 0.65 (phan xa nhanh o toc do cao!) hoac >= 2 hits
+            confirmed = (tr['hits'] >= 2) or (lx <= 1.65 and tr['conf'] >= 0.65)
+            if confirmed and -0.22 <= lx <= 2.45 and abs(ly) <= 1.25:
+                active_veh.append({
+                    'id': tr['id'],
+                    'lx': round(lx, 3),
+                    'ly': round(ly, 3),
+                    'r': round(tr['r'] + pad_m, 3),
+                    'raw_r': round(tr['r'], 3),
+                    'age_s': round(age, 2),
+                })
+        self.tracks = kept[-24:]
+        self.last_veh_obs = active_veh
+
+        if not active_veh:
+            return r_out, v_out, active_veh
+
+        # 3. Giao diem tia - hinh tron vector hoa cho toan bo 180 tia LiDAR!
+        n = int(r_out.size)
+        ang_rad = np.radians(np.linspace(-180.0, 180.0, n, endpoint=False, dtype=np.float32))
+        ux = np.cos(ang_rad)
+        uy = np.sin(ang_rad)
+        injected_mask = np.zeros(n, dtype=bool)
+        rmax = float(max_range_m)
+
+        for o in active_veh:
+            ocx = float(o['lx'])
+            ocy = float(o['ly'])
+            rad = float(o['r'])
+            proj = ocx * ux + ocy * uy
+            oc2 = ocx * ocx + ocy * ocy
+            disc = proj * proj - (oc2 - rad * rad)
+            ok = (disc >= 0.0) & (proj > 0.0)
+            if not np.any(ok):
+                continue
+            t_hit = proj - np.sqrt(np.maximum(disc, 0.0))
+            valid_hit = ok & (t_hit > 0.08) & (t_hit < rmax)
+            if not np.any(valid_hit):
+                continue
+            cur_eff = np.where(v_out > 0, r_out, rmax + 1.0)
+            closer = valid_hit & (t_hit < cur_eff)
+            if np.any(closer):
+                r_out = np.where(closer, t_hit, r_out).astype(np.float32)
+                v_out = np.where(closer, np.uint8(1), v_out)
+                injected_mask |= closer
+
+        self.last_injected_rays = int(np.sum(injected_mask))
+        return r_out, v_out, active_veh
 
 
 # Precomputed ego-BEV grid cho Camera quang hoc (54 x 49 o, tam nhin 2.70m cho chay toc do toi da 1.00!)
@@ -894,7 +1198,7 @@ class DecideCamPrimaryArbitrator(object):
         return bool(obs_w <= 0.36)
 
     def arbitrate(self, lidar_nav, lidar_out, gate, dt, sim_t, cam_drive=None,
-                  cam_wall_rays=None, cam_wall_angles=None):
+                  cam_wall_rays=None, cam_wall_angles=None, cam_low_obs_veh=None):
         dt = max(1e-3, min(0.25, float(dt)))
         if self._avoid_hold_s > 0.0:
             self._avoid_hold_s = max(0.0, self._avoid_hold_s - dt)
@@ -953,12 +1257,18 @@ class DecideCamPrimaryArbitrator(object):
             out['control_owner'] = self.owner
             return out
 
-        # 4. LiDAR phat hien vat can hop/tru/sat mui -> BAN GIAO QUYEN NE VAT CAN CHO LIDAR!
-        if self._lidar_sees_obstacle(lidar_nav, out, cam_wall_rays=cam_wall_rays, cam_wall_angles=cam_wall_angles):
+        # 4. LiDAR (hoac Camera vat can thap) phat hien vat can hop/tru/vat thap -> BAN GIAO QUYEN NE VAT CAN!
+        cam_obs_near = False
+        trig_d_eff = float(self.params['lidar_avoid_trigger_m']) + max(0.0, (self._prev_thr - 0.52) * 0.65)
+        for co in (cam_low_obs_veh or []):
+            if -0.05 <= float(co['lx']) <= trig_d_eff and abs(float(co['ly'])) <= (0.24 + float(co['r'])):
+                cam_obs_near = True
+                break
+        if cam_obs_near or self._lidar_sees_obstacle(lidar_nav, out, cam_wall_rays=cam_wall_rays, cam_wall_angles=cam_wall_angles):
             self._avoid_hold_s = max(self._avoid_hold_s, float(self.params['lidar_avoid_hold_s']))
 
         if self._avoid_hold_s > 0.0:
-            self.owner = 'LIDAR_AVOID'
+            self.owner = 'CAM_OBS_AVOID' if cam_obs_near else 'LIDAR_AVOID'
             self.lidar_avoid_steps += 1
             st_l = float(out['steer'])
             thr_l = float(out['throttle'])
@@ -977,9 +1287,9 @@ class DecideCamPrimaryArbitrator(object):
             lidar_nav._prev_steer, lidar_nav._prev_thr = st_l, thr_l
             out['steer'] = round(st_l, 3)
             out['throttle'] = round(thr_l, 3)
-            out['mode'] = 'LIDAR_AVOID'
+            out['mode'] = 'CAM_OBS_AVOID' if cam_obs_near else 'LIDAR_AVOID'
             out['speed_state'] = 'TURN'
-            out['speed_reason'] = 'LIDAR NE VAT CAN'
+            out['speed_reason'] = 'CAM NE VAT THAP' if cam_obs_near else 'LIDAR NE VAT CAN'
             out['control_owner'] = self.owner
             return out
 
@@ -1084,15 +1394,19 @@ class DecideLidarCamNavigator(object):
         self.lidar_nav = LidarGapNavigator(params=merged_sense)
         self.tl_gate = DecideTrafficLightGate(params=tl_params)
         self.arb = DecideCamPrimaryArbitrator(params=tl_params)
+        self.low_obs_tracker = CameraLowObstacleTracker(params=tl_params)
         self._last_tl_ev_n = 0
         self.last_cam_deadend = None
+        self.last_cam_low_obs = []
 
     def reset(self):
         self.lidar_nav.reset()
         self.tl_gate.reset()
         self.arb.reset()
+        self.low_obs_tracker.reset()
         self._last_tl_ev_n = 0
         self.last_cam_deadend = None
+        self.last_cam_low_obs = []
 
     def update_params(self, updates):
         if not updates:
@@ -1100,10 +1414,12 @@ class DecideLidarCamNavigator(object):
         self.lidar_nav.update_params(updates)
         self.tl_gate.update_params(updates)
         self.arb.update_params(updates)
+        self.low_obs_tracker.update_params(updates)
 
     def step(self, ranges_180, valid_180, dt, sim_t, tl_dets=None, frame_bgr=None,
              odom=None, odom_valid=False, cam_deadend=None, cam_drive=None,
-             cam_wall_rays=None, cam_wall_angles=None):
+             cam_wall_rays=None, cam_wall_angles=None, cam_low_obs=None,
+             road_logits=None, ctrl=None):
         gate = self.tl_gate.update(tl_dets or [], dt, sim_t, frame_bgr=frame_bgr)
         # Dong bo nhat ky su kien den vao lidar_nav.event_log de hien chung 1 bang nhat ky!
         if len(self.tl_gate.event_log) > self._last_tl_ev_n:
@@ -1115,8 +1431,20 @@ class DecideLidarCamNavigator(object):
             cam_deadend = detect_cam_deadend_from_frame(frame_bgr, params=self.tl_gate.params)
         self.last_cam_deadend = cam_deadend
 
+        if cam_low_obs is None and frame_bgr is not None and float(self.low_obs_tracker.params.get('use_cam_low_obs', 1.0)) >= 0.5:
+            cam_low_obs = detect_cam_low_obstacles_from_frame(
+                frame_bgr, road_logits=road_logits, ctrl=ctrl, params=self.low_obs_tracker.params
+            )
+        self.last_cam_low_obs = list(cam_low_obs or [])
+
+        # Hop nhat VAT CAN THAP do Camera thay (ke ca trong vung mu <22cm) vao mang tia 180 truoc khi chay DWA/FTG!
+        fused_r, fused_v, cam_obs_veh = self.low_obs_tracker.update_and_fuse(
+            self.last_cam_low_obs, ranges_180, valid_180, self.lidar_nav.est_pose, sim_t,
+            max_range_m=float(self.lidar_nav.params.get('max_range_m', 4.0)),
+        )
+
         lidar_out = self.lidar_nav.step(
-            ranges_180, valid_180, dt, sim_t,
+            fused_r, fused_v, dt, sim_t,
             odom=odom, odom_valid=odom_valid,
             external_stop=gate['stop'],
             external_speed_cap=gate['speed_cap'],
@@ -1128,6 +1456,7 @@ class DecideLidarCamNavigator(object):
             cam_drive=cam_drive,
             cam_wall_rays=cam_wall_rays,
             cam_wall_angles=cam_wall_angles,
+            cam_low_obs_veh=cam_obs_veh,
         )
         out['tl_state'] = gate['state']
         out['tl_color'] = gate['light_color']
@@ -1135,4 +1464,6 @@ class DecideLidarCamNavigator(object):
         out['tl_dist_m'] = gate['dist_m']
         out['tl_det'] = gate['det']
         out['cam_deadend'] = cam_deadend
+        out['cam_low_obs_veh'] = cam_obs_veh
+        out['cam_low_obs_rays'] = int(self.low_obs_tracker.last_injected_rays)
         return out

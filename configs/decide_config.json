@@ -44,7 +44,11 @@
     "v_cam_corner": 0.28,
     "v_cam_avoid": 0.24,
     "lidar_avoid_trigger_m": 1.25,
-    "lidar_avoid_hold_s": 0.38
+    "lidar_avoid_hold_s": 0.38,
+    "use_cam_low_obs": 1.0,
+    "cam_low_obs_max_dist_m": 2.25,
+    "cam_low_obs_pad_m": 0.015,
+    "cam_low_obs_ttl_s": 2.60
   },
   "parking": {
     "min_hold_stop_s": 3.5,

@@ -25,6 +25,7 @@ from .camera import LatestFrameGrabber, SyncGrabber, build_source
 from .decide import (
     DecideLidarCamNavigator,
     detect_cam_deadend_from_frame,
+    detect_cam_low_obstacles_from_frame,
     extract_cam_drive_from_lane_ctrl,
     load_decide_config,
 )
@@ -130,6 +131,7 @@ class DecideLidarCamUI(object):
         self._latest_cam_bgr = None
         self._latest_cam_drive = None
         self._latest_cam_deadend = None
+        self._latest_cam_low_obs = []
         self._log_lines = []
 
         self._build_widgets()
@@ -174,6 +176,8 @@ class DecideLidarCamUI(object):
 
         self.chk_cam_primary = w.Checkbox(value=True, description='Camera dan duong chinh (chay nhanh) + LiDAR ne vat can')
         self.chk_cam_primary.observe(self._on_cam_primary_toggle, names='value')
+        self.chk_cam_low_obs = w.Checkbox(value=True, description='Camera nhan dien & ne VAT CAN THAP (< LiDAR 15cm)')
+        self.chk_cam_low_obs.observe(self._on_cam_low_obs_toggle, names='value')
         self.chk_tl_cam = w.Checkbox(value=True, description='Bat Camera nhan dien DEN XANH/DO (15s/15s)')
         self.chk_tl_cam.observe(self._on_tl_toggle, names='value')
         self.chk_cam_de = w.Checkbox(value=True, description='Bat Camera phat hien GOC CUT (theo nguong m)')
@@ -217,11 +221,14 @@ class DecideLidarCamUI(object):
         vis_row = w.HBox([self.img_cam, self.img_radar])
         btn_row = w.HBox([self.btn_open, self.btn_run, self.btn_stop, self.btn_estop, self.btn_close])
         left_col = w.VBox([self.status_html, vis_row, btn_row, self.log_box])
-        right_col = w.VBox([w.HTML('<b>Tinh chinh nhanh Bai 3 - DECIDE:</b>'), self.chk_cam_primary, self.chk_tl_cam, self.chk_cam_de, self.dd_lidar, self.dd_drive] + sliders)
+        right_col = w.VBox([w.HTML('<b>Tinh chinh nhanh Bai 3 - DECIDE:</b>'), self.chk_cam_primary, self.chk_cam_low_obs, self.chk_tl_cam, self.chk_cam_de, self.dd_lidar, self.dd_drive] + sliders)
         self.root = w.HBox([left_col, right_col])
 
     def _on_cam_primary_toggle(self, change):
         self.nav.update_params({'use_cam_primary': 1.0 if change['new'] else 0.0})
+
+    def _on_cam_low_obs_toggle(self, change):
+        self.nav.update_params({'use_cam_low_obs': 1.0 if change['new'] else 0.0})
 
     def _on_tl_toggle(self, change):
         self.nav.tl_gate.update_params({'use_tl_camera': 1.0 if change['new'] else 0.0})
@@ -380,9 +387,10 @@ class DecideLidarCamUI(object):
                 frame_idx += 1
                 # 1. Model 1 LaneRoadModel (TensorRT ~9ms) -> Pure Pursuit bam tam duong toc do cao
                 cam_drive = None
+                logits = None
+                ctrl_mod = getattr(self.shared_engine, 'ctrl', None)
                 if float(self.nav.arb.params.get('use_cam_primary', 1.0)) >= 0.5:
                     lane_mod = getattr(self.shared_engine, 'lane_model', None)
-                    ctrl_mod = getattr(self.shared_engine, 'ctrl', None)
                     if lane_mod is not None and ctrl_mod is not None:
                         sh = getattr(self.shared_engine, 'lane_shading', None)
                         lane_bgr = sh.apply(raw) if sh is not None else raw
@@ -391,8 +399,11 @@ class DecideLidarCamUI(object):
 
                 pre = getattr(self.shared_engine, 'see_pre', None)
                 clean = pre.process(raw) if pre is not None else raw
-                # 2. Phat hien goc cut bang Camera (<0.8ms CPU, co nguong khoang cach)
+                # 2. Phat hien goc cut & VAT CAN THAP (< LiDAR 15cm) bang Camera (~1.5ms CPU, 0 GPU!)
                 cam_de = detect_cam_deadend_from_frame(clean, params=self.nav.tl_gate.params)
+                cam_lo = detect_cam_low_obstacles_from_frame(
+                    clean, road_logits=logits, ctrl=ctrl_mod, params=self.nav.low_obs_tracker.params
+                )
 
                 # 3. YOLO SEE (~10 Hz, moi 3 frame) CHI loc den Xanh/Do (15s/15s) -> giu Lane chay 25-30 Hz!
                 if (frame_idx % 3) == 1 or not last_tl_only:
@@ -407,6 +418,7 @@ class DecideLidarCamUI(object):
                     self._latest_cam_bgr = clean
                     self._latest_cam_drive = cam_drive
                     self._latest_cam_deadend = cam_de
+                    self._latest_cam_low_obs = list(cam_lo)
                     self._cam_ms = cam_ms
                     self._cam_seq += 1
                     is_armed = self.armed
@@ -414,15 +426,17 @@ class DecideLidarCamUI(object):
                     lid_age = now - self._latest_lidar_t
                     sim_t_c = now - self._start_t
 
-                # 4. Gui lenh lai + ga TRUC TIEP o 25-30 Hz khi Camera dang dan duong (phan xa nhanh gap 3x LiDAR!)
+                # 4. Gui lenh lai + ga TRUC TIEP o 25-30 Hz khi Camera dang dan duong (neu chua co vat thap gan!)
                 if (is_armed and cam_drive and cam_drive.get('valid', False)
                         and lid_out is not None and lid_age <= 0.35
+                        and not cam_lo
                         and float(self.nav.arb.params.get('use_cam_primary', 1.0)) >= 0.5):
                     with self._nav_lock:
                         if self.armed and self.nav.arb.owner == 'CAM_PRIMARY':
                             gate_c = self.nav.tl_gate.update(last_tl_only, cam_dt, sim_t_c, frame_bgr=clean)
                             out_c = self.nav.arb.arbitrate(
-                                self.nav.lidar_nav, lid_out, gate_c, cam_dt, sim_t_c, cam_drive=cam_drive
+                                self.nav.lidar_nav, lid_out, gate_c, cam_dt, sim_t_c,
+                                cam_drive=cam_drive, cam_low_obs_veh=self.nav.low_obs_tracker.last_veh_obs,
                             )
                             self._send_drive(out_c['steer'], out_c['throttle'])
 
@@ -435,6 +449,11 @@ class DecideLidarCamUI(object):
                         cv2.rectangle(vis, (x1, y1), (x2, y2), col, 2)
                         cv2.putText(vis, '%s %.2f' % (SEE_SHORT.get(int(d.get('class_id', 7)), 'TL'), d['conf']),
                                     (x1, max(12, y1 - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, col, 1)
+                    for lo in cam_lo:
+                        lx1, ly1, lx2, ly2 = [int(round(v)) for v in lo['bbox']]
+                        cv2.rectangle(vis, (lx1, ly1), (lx2, ly2), (255, 220, 0), 2)
+                        cv2.putText(vis, 'LOW %.2fm' % float(lo['x_m']),
+                                    (lx1, max(12, ly1 - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 220, 0), 1)
                     if cam_de and cam_de.get('detected') and cam_de.get('cam_box_px'):
                         bx1, by1, bx2, by2 = [int(round(v)) for v in cam_de['cam_box_px']]
                         dcol = (0, 220, 255) if cam_de.get('in_range') else (140, 140, 140)
@@ -480,6 +499,7 @@ class DecideLidarCamUI(object):
                 cam_bgr = self._latest_cam_bgr
                 cam_drive = self._latest_cam_drive
                 cam_de = self._latest_cam_deadend
+                cam_lo = list(self._latest_cam_low_obs)
                 cam_seq = self._cam_seq
                 cam_ms = self._cam_ms
                 is_armed = self.armed
@@ -492,6 +512,7 @@ class DecideLidarCamUI(object):
                         tl_dets=tl_dets, frame_bgr=cam_bgr,
                         odom=fr.odom, odom_valid=fr.odom_valid,
                         cam_deadend=cam_de, cam_drive=cam_drive,
+                        cam_low_obs=cam_lo,
                     )
                     if self.armed:
                         self._send_drive(out['steer'], out['throttle'])
