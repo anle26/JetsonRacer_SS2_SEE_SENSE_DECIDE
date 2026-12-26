@@ -1317,6 +1317,30 @@ class DecideCamPrimaryArbitrator(object):
             out['control_owner'] = self.owner
             return out
 
+        # 3c. Nga ba chu T / cua 90 deg ngoai goc nhin Camera (+-72 deg):
+        #     Chi ban giao LiDAR 360 deg khi chinh BEV cua Camera bi ngan/cut (`cam_depth_now < 1.15m`)
+        #     va LiDAR 360 deg thay nhanh mo sau han o phia NGUOC CHIEU voi Camera!
+        lidar_tgt_deg = float(out.get('target_deg', 0.0))
+        cam_tgt_deg = float(cam_drive.get('target_deg', 0.0))
+        cam_depth_now = float(cam_drive.get('road_depth_m', 2.0))
+        if (cam_depth_now < 1.15
+                and abs(lidar_tgt_deg) >= 52.0
+                and (lidar_tgt_deg * cam_tgt_deg < -80.0 or abs(lidar_tgt_deg - cam_tgt_deg) >= 75.0)):
+            self.owner = 'LIDAR_TJUNC'
+            st_l = float(out['steer'])
+            thr_l = min(float(self.params['v_cam_corner']), max(0.18, float(out['throttle'])))
+            if gate and gate.get('speed_cap') is not None and thr_l > 0.0:
+                thr_l = min(thr_l, max(0.0, float(gate['speed_cap'])))
+            self._prev_steer, self._prev_thr = st_l, thr_l
+            lidar_nav._prev_steer, lidar_nav._prev_thr = st_l, thr_l
+            out['steer'] = round(st_l, 3)
+            out['throttle'] = round(thr_l, 3)
+            out['mode'] = 'LIDAR_TJUNC'
+            out['speed_state'] = 'TURN'
+            out['speed_reason'] = 'LIDAR 360 CUA NGA BA'
+            out['control_owner'] = self.owner
+            return out
+
         # 4. LiDAR (hoac Camera vat can thap) phat hien vat can hop/tru/vat thap -> BAN GIAO QUYEN NE VAT CAN!
         cam_obs_near = False
         trig_d_eff = float(self.params['lidar_avoid_trigger_m']) + max(0.0, (self._prev_thr - 0.52) * 0.65)
@@ -1335,12 +1359,26 @@ class DecideCamPrimaryArbitrator(object):
             v_av = float(self.params['v_cam_avoid'])
             st_av = out.get('stats') or {}
             mf_av = float(st_av.get('min_front_m', 9.9))
+            ml_av = float(st_av.get('min_left_m', 9.9))
+            mr_av = float(st_av.get('min_right_m', 9.9))
+            # Do khoang thoang hinh non hep (+-16 deg) de hem 0.515m khong bi tuong ben keo cham oan!
+            recon_r = getattr(lidar_nav, 'last_recon_r', None)
+            recon_m = getattr(lidar_nav, 'last_recon_mask', None)
+            nf_av = mf_av
+            if recon_r is not None and recon_m is not None and len(recon_r) > 0:
+                ang_d = np.linspace(-180.0, 180.0, len(recon_r), endpoint=False, dtype=np.float32)
+                m_nf = (np.abs(ang_d) <= 16.0) & ((recon_m == 1) | (recon_m == 3))
+                if np.any(m_nf):
+                    nf_av = float(np.min(recon_r[m_nf]))
             # Cho phep keo toc do luon len dung gia tri thanh truot `v_cam_avoid` khi khe thoang (co DWA giam sat!)
-            if not getattr(lidar_nav, '_tight_weave', False) and thr_l > 0.0:
-                if mf_av > 0.65:
-                    thr_l = min(v_av, max(thr_l, v_av * 0.92))
-                elif mf_av > 0.45:
-                    thr_l = min(v_av, max(thr_l, v_av * 0.72))
+            if thr_l > 0.0:
+                if not getattr(lidar_nav, '_tight_weave', False):
+                    if nf_av > 0.68 and min(ml_av, mr_av) > 0.16:
+                        thr_l = min(v_av, max(thr_l, v_av * 0.92))
+                    elif nf_av > 0.48 and min(ml_av, mr_av) > 0.14:
+                        thr_l = min(v_av, max(thr_l, v_av * 0.72))
+                elif nf_av > 0.56 and abs(st_l) < 0.42 and min(ml_av, mr_av) > 0.15:
+                    thr_l = min(v_av * 0.68, max(thr_l, min(0.24, v_av * 0.65)))
             if gate and gate.get('speed_cap') is not None and thr_l > 0.0:
                 thr_l = min(thr_l, max(0.0, float(gate['speed_cap'])))
             self._prev_steer, self._prev_thr = st_l, thr_l
