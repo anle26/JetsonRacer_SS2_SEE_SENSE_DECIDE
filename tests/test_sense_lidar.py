@@ -279,6 +279,16 @@ def test_unified_two_tab_ui():
         hub.switch_tab(2)
         assert hub.sense_ui.is_armed is False, 'Chuyen sang Tab 3 phai tu dong DISARM Tab 2!'
 
+        # 3b. Mo LiDAR + Camera o Tab 3 DECIDE (synthetic) -> PHAI render ra anh JPEG camera & radar!
+        hub.decide_ui._on_open()
+        t_wait = time.time()
+        while time.time() - t_wait < 2.5:
+            if len(hub.decide_ui.img_cam.value or b'') > 100 and len(hub.decide_ui.img_radar.value or b'') > 100:
+                break
+            time.sleep(0.05)
+        assert len(hub.decide_ui.img_cam.value or b'') > 100, 'Tab 3 DECIDE camera JPEG khong hien thi!'
+        assert len(hub.decide_ui.img_radar.value or b'') > 100, 'Tab 3 DECIDE radar JPEG khong hien thi!'
+
         # 4. Global E-STOP tat dong thoi ca 3 Tab
         hub.see_ui.engine.arm()
         hub.sense_ui._on_start_auto()

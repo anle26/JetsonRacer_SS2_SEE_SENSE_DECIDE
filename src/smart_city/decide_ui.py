@@ -110,6 +110,7 @@ class DecideLidarCamUI(object):
         self.nav = DecideLidarCamNavigator(sense_params=self.ncfg, tl_params=self.tl_cfg)
         self.lidar_src = None
         self.cam_grabber = None
+        self._owns_cam_grabber = False
         self._run_logger = None
 
         self._lock = threading.Lock()
@@ -254,9 +255,17 @@ class DecideLidarCamUI(object):
             )
             self.lidar_src.start()
             if self.shared_engine is not None:
-                src = build_source(self.shared_engine.cfg, self.source_kind, video_path=self.video_path, n_frames=300)
-                g_cls = SyncGrabber if self.source_kind in ('synthetic', 'video') else LatestFrameGrabber
-                self.cam_grabber = g_cls(src).start()
+                if getattr(self.shared_engine, 'grabber', None) is not None:
+                    self.cam_grabber = self.shared_engine.grabber
+                    self._owns_cam_grabber = False
+                else:
+                    src = build_source(self.shared_engine.cfg, self.source_kind, video_path=self.video_path, n_frames=300)
+                    g_cls = SyncGrabber if self.source_kind in ('synthetic', 'video') else LatestFrameGrabber
+                    self.cam_grabber = g_cls(src).start()
+                    self._owns_cam_grabber = True
+                    cam_err = getattr(self.cam_grabber, 'error', None)
+                    if cam_err is not None:
+                        raise RuntimeError('Khong mo duoc camera (%s): %s' % (self.source_kind, cam_err))
             self._running = True
             self._last_lidar_seq = None
             self._last_scan_t = None
@@ -335,11 +344,13 @@ class DecideLidarCamUI(object):
                 pass
             self.lidar_src = None
         if self.cam_grabber is not None:
-            try:
-                self.cam_grabber.stop()
-            except Exception:
-                pass
+            if self._owns_cam_grabber:
+                try:
+                    self.cam_grabber.stop()
+                except Exception:
+                    pass
             self.cam_grabber = None
+            self._owns_cam_grabber = False
         self.btn_open.disabled = False
         self.btn_run.disabled = True
         self.btn_stop.disabled = True
@@ -351,84 +362,96 @@ class DecideLidarCamUI(object):
         last_cam_t = time.monotonic()
         frame_idx = 0
         last_tl_only = []
+        last_err_t = 0.0
+        proc_w = int(getattr(self.shared_engine, 'proc_w', 320)) if self.shared_engine is not None else 320
+        proc_h = int(getattr(self.shared_engine, 'proc_h', 240)) if self.shared_engine is not None else 240
         while self._running:
             t0 = time.monotonic()
             if self.cam_grabber is None or self.shared_engine is None:
                 time.sleep(0.08)
                 continue
-            raw, _fid, _ts = self.cam_grabber.get()
-            if raw is None:
-                time.sleep(0.015)
-                continue
-            frame_idx += 1
-            # 1. Model 1 LaneRoadModel (TensorRT ~9ms) -> Pure Pursuit bam tam duong toc do cao
-            cam_drive = None
-            if float(self.nav.arb.params.get('use_cam_primary', 1.0)) >= 0.5:
-                lane_mod = getattr(self.shared_engine, 'lane_model', None)
-                ctrl_mod = getattr(self.shared_engine, 'ctrl', None)
-                if lane_mod is not None and ctrl_mod is not None:
-                    sh = getattr(self.shared_engine, 'lane_shading', None)
-                    lane_bgr = sh.apply(raw) if sh is not None else raw
-                    logits = lane_mod.infer(lane_bgr)
-                    cam_drive = extract_cam_drive_from_lane_ctrl(ctrl_mod, logits, lane_bgr)
+            try:
+                raw, _fid = self.cam_grabber.read()
+                if raw is None:
+                    time.sleep(0.015)
+                    continue
+                if raw.shape[1] != proc_w or raw.shape[0] != proc_h:
+                    raw = cv2.resize(raw, (proc_w, proc_h), interpolation=cv2.INTER_AREA)
+                frame_idx += 1
+                # 1. Model 1 LaneRoadModel (TensorRT ~9ms) -> Pure Pursuit bam tam duong toc do cao
+                cam_drive = None
+                if float(self.nav.arb.params.get('use_cam_primary', 1.0)) >= 0.5:
+                    lane_mod = getattr(self.shared_engine, 'lane_model', None)
+                    ctrl_mod = getattr(self.shared_engine, 'ctrl', None)
+                    if lane_mod is not None and ctrl_mod is not None:
+                        sh = getattr(self.shared_engine, 'lane_shading', None)
+                        lane_bgr = sh.apply(raw) if sh is not None else raw
+                        logits = lane_mod.infer(lane_bgr)
+                        cam_drive = extract_cam_drive_from_lane_ctrl(ctrl_mod, logits, lane_bgr)
 
-            pre = getattr(self.shared_engine, 'see_pre', None)
-            clean = pre.process(raw) if pre is not None else raw
-            # 2. Phat hien goc cut bang Camera (<0.8ms CPU, co nguong khoang cach)
-            cam_de = detect_cam_deadend_from_frame(clean, params=self.nav.tl_gate.params)
+                pre = getattr(self.shared_engine, 'see_pre', None)
+                clean = pre.process(raw) if pre is not None else raw
+                # 2. Phat hien goc cut bang Camera (<0.8ms CPU, co nguong khoang cach)
+                cam_de = detect_cam_deadend_from_frame(clean, params=self.nav.tl_gate.params)
 
-            # 3. YOLO SEE (~10 Hz, moi 3 frame) CHI loc den Xanh/Do (15s/15s) -> giu Lane chay 25-30 Hz!
-            if (frame_idx % 3) == 1 or not last_tl_only:
-                dets = self.shared_engine.see_model.detect(clean)
-                last_tl_only = [d for d in dets if d.get('class_name') in ('tl_red', 'tl_green')]
-            cam_ms = float(self.shared_engine.see_model.last_infer_ms)
-            now = time.monotonic()
-            cam_dt = max(0.015, min(0.12, now - last_cam_t))
-            last_cam_t = now
-            with self._lock:
-                self._latest_tl_dets = list(last_tl_only)
-                self._latest_cam_bgr = clean
-                self._latest_cam_drive = cam_drive
-                self._latest_cam_deadend = cam_de
-                self._cam_ms = cam_ms
-                self._cam_seq += 1
-                is_armed = self.armed
-                lid_out = self._latest_lidar_out
-                lid_age = now - self._latest_lidar_t
-                sim_t_c = now - self._start_t
+                # 3. YOLO SEE (~10 Hz, moi 3 frame) CHI loc den Xanh/Do (15s/15s) -> giu Lane chay 25-30 Hz!
+                if (frame_idx % 3) == 1 or not last_tl_only:
+                    dets = self.shared_engine.see_model.detect(clean)
+                    last_tl_only = [d for d in dets if d.get('class_name') in ('tl_red', 'tl_green')]
+                cam_ms = float(self.shared_engine.see_model.last_infer_ms)
+                now = time.monotonic()
+                cam_dt = max(0.015, min(0.12, now - last_cam_t))
+                last_cam_t = now
+                with self._lock:
+                    self._latest_tl_dets = list(last_tl_only)
+                    self._latest_cam_bgr = clean
+                    self._latest_cam_drive = cam_drive
+                    self._latest_cam_deadend = cam_de
+                    self._cam_ms = cam_ms
+                    self._cam_seq += 1
+                    is_armed = self.armed
+                    lid_out = self._latest_lidar_out
+                    lid_age = now - self._latest_lidar_t
+                    sim_t_c = now - self._start_t
 
-            # 4. Gui lenh lai + ga TRUC TIEP o 25-30 Hz khi Camera dang dan duong (phan xa nhanh gap 3x LiDAR!)
-            if (is_armed and cam_drive and cam_drive.get('valid', False)
-                    and lid_out is not None and lid_age <= 0.35
-                    and float(self.nav.arb.params.get('use_cam_primary', 1.0)) >= 0.5):
-                with self._nav_lock:
-                    if self.armed and self.nav.arb.owner == 'CAM_PRIMARY':
-                        gate_c = self.nav.tl_gate.update(last_tl_only, cam_dt, sim_t_c, frame_bgr=clean)
-                        out_c = self.nav.arb.arbitrate(
-                            self.nav.lidar_nav, lid_out, gate_c, cam_dt, sim_t_c, cam_drive=cam_drive
-                        )
-                        self._send_drive(out_c['steer'], out_c['throttle'])
+                # 4. Gui lenh lai + ga TRUC TIEP o 25-30 Hz khi Camera dang dan duong (phan xa nhanh gap 3x LiDAR!)
+                if (is_armed and cam_drive and cam_drive.get('valid', False)
+                        and lid_out is not None and lid_age <= 0.35
+                        and float(self.nav.arb.params.get('use_cam_primary', 1.0)) >= 0.5):
+                    with self._nav_lock:
+                        if self.armed and self.nav.arb.owner == 'CAM_PRIMARY':
+                            gate_c = self.nav.tl_gate.update(last_tl_only, cam_dt, sim_t_c, frame_bgr=clean)
+                            out_c = self.nav.arb.arbitrate(
+                                self.nav.lidar_nav, lid_out, gate_c, cam_dt, sim_t_c, cam_drive=cam_drive
+                            )
+                            self._send_drive(out_c['steer'], out_c['throttle'])
 
-            if now - last_ui >= 0.30:
-                last_ui = now
-                vis = clean.copy()
-                for d in last_tl_only:
-                    x1, y1, x2, y2 = [int(round(v)) for v in d['bbox']]
-                    col = SEE_COLORS_BGR.get(int(d.get('class_id', 7)), (0, 255, 255))
-                    cv2.rectangle(vis, (x1, y1), (x2, y2), col, 2)
-                    cv2.putText(vis, '%s %.2f' % (SEE_SHORT.get(int(d.get('class_id', 7)), 'TL'), d['conf']),
-                                (x1, max(12, y1 - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, col, 1)
-                if cam_de and cam_de.get('detected') and cam_de.get('cam_box_px'):
-                    bx1, by1, bx2, by2 = [int(round(v)) for v in cam_de['cam_box_px']]
-                    dcol = (0, 220, 255) if cam_de.get('in_range') else (140, 140, 140)
-                    cv2.rectangle(vis, (bx1, by1), (bx2, by2), dcol, 2)
-                    cv2.putText(vis, str(cam_de.get('reason', 'GOC CUT')),
-                                (bx1, max(12, by1 - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.42, dcol, 1)
-                cv2.putText(vis, '%s | TL:%s | %.0fms' % (self.nav.arb.owner, self.nav.tl_gate.state, cam_ms),
-                            (6, vis.shape[0] - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (255, 255, 255), 1)
-                ok, buf = cv2.imencode('.jpg', vis, [int(cv2.IMWRITE_JPEG_QUALITY), 60])
-                if ok:
-                    self.img_cam.value = buf.tobytes()
+                if now - last_ui >= 0.30:
+                    last_ui = now
+                    vis = clean.copy()
+                    for d in last_tl_only:
+                        x1, y1, x2, y2 = [int(round(v)) for v in d['bbox']]
+                        col = SEE_COLORS_BGR.get(int(d.get('class_id', 7)), (0, 255, 255))
+                        cv2.rectangle(vis, (x1, y1), (x2, y2), col, 2)
+                        cv2.putText(vis, '%s %.2f' % (SEE_SHORT.get(int(d.get('class_id', 7)), 'TL'), d['conf']),
+                                    (x1, max(12, y1 - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, col, 1)
+                    if cam_de and cam_de.get('detected') and cam_de.get('cam_box_px'):
+                        bx1, by1, bx2, by2 = [int(round(v)) for v in cam_de['cam_box_px']]
+                        dcol = (0, 220, 255) if cam_de.get('in_range') else (140, 140, 140)
+                        cv2.rectangle(vis, (bx1, by1), (bx2, by2), dcol, 2)
+                        cv2.putText(vis, str(cam_de.get('reason', 'GOC CUT')),
+                                    (bx1, max(12, by1 - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.42, dcol, 1)
+                    cv2.putText(vis, '%s | TL:%s | %.0fms' % (self.nav.arb.owner, self.nav.tl_gate.state, cam_ms),
+                                (6, vis.shape[0] - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (255, 255, 255), 1)
+                    ok, buf = cv2.imencode('.jpg', vis, [int(cv2.IMWRITE_JPEG_QUALITY), 60])
+                    if ok:
+                        self.img_cam.value = buf.tobytes()
+            except Exception as exc:
+                now_e = time.monotonic()
+                if now_e - last_err_t >= 2.0:
+                    last_err_t = now_e
+                    self._log('Loi luong Camera DECIDE: %s' % exc)
+                time.sleep(0.10)
             slp = 0.033 - (time.monotonic() - t0)
             if slp > 0.0:
                 time.sleep(slp)
