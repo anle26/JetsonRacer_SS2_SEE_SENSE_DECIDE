@@ -36,13 +36,14 @@ models/*
 *.engine
 *.plan
 
-# NGOAI LE: giu file ONNX nhe (opset=11, ir=6) va goi zip engine build san JetPack 4.5.1 trong Git.
+# NGOAI LE: giu file ONNX nhe (opset=11, ir=6) va goi zip engine build san (JetPack 4.5.1 & 4.6) trong Git.
 # KHONG track file .engine da giai nen de `git pull` / `git reset --hard` KHONG bao gio bi xung dot!
 !models/lane_road_only_fast.onnx
 !models/yolov5nu_see_416.onnx
 !models/yolov8n_see_416.onnx
 !models/sense_lidar_*.onnx
 !models/trt_engines_jp451.zip
+!models/trt_engines_jp46.zip
 
 # Virtual envs, IDE & OS junk
 .venv/

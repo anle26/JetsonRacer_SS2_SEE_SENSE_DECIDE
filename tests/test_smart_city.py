@@ -741,6 +741,26 @@ def test_prebuilt_engine_zip_pack_and_extract():
         assert extract_prebuilt_trt_engine(dst_yolo, archive_path=zmanual) is True
         with open(dst_yolo, 'rb') as fh:
             assert fh.read() == b'MANUAL_YOLO_ENG'
+
+        # 4. Tu dong chon dung goi zip theo ban JetPack (jp46 cho TRT 8.x, jp451 cho TRT 7.x)
+        from smart_city.trt_runtime import default_prebuilt_engine_zip  # noqa: E402
+        assert default_prebuilt_engine_zip('8.2.1.8') == 'trt_engines_jp46.zip'
+        assert default_prebuilt_engine_zip('7.1.3.0') == 'trt_engines_jp451.zip'
+        z46 = os.path.join(dst_dir, 'trt_engines_jp46.zip')
+        with open(eng_a, 'wb') as fh:
+            fh.write(b'TRT_ENGINE_JP46_DATA')
+        with open(dst_onnx, 'wb') as fh:
+            fh.write(b'ONNX_LANE_V1')
+        pack_prebuilt_trt_engines([eng_a], z46, onnx_map={eng_a: onnx_a})
+        if os.path.exists(dst_eng):
+            os.remove(dst_eng)
+        assert extract_prebuilt_trt_engine(dst_eng, onnx_path=dst_onnx, trt_version='8.2.1.8') is True
+        with open(dst_eng, 'rb') as fh:
+            assert fh.read() == b'TRT_ENGINE_JP46_DATA'
+        os.remove(dst_eng)
+        assert extract_prebuilt_trt_engine(dst_eng, onnx_path=dst_onnx, trt_version='7.1.3.0') is True
+        with open(dst_eng, 'rb') as fh:
+            assert fh.read() == b'TRT_ENGINE_LANE_V1_DATA'
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print('[OK] test_prebuilt_engine_zip_pack_and_extract')

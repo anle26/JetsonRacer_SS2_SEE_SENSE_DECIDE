@@ -25,10 +25,10 @@ sys.path.insert(0, os.path.join(ROOT, 'src'))
 from smart_city.lane_model import LaneRoadModel  # noqa: E402
 from smart_city.see_model import SeeYoloModel  # noqa: E402
 from smart_city.trt_runtime import (  # noqa: E402
-    DEFAULT_PREBUILT_ENGINE_ZIP,
     _CudaDriverRuntime,
     _CudartRuntime,
     auto_build_trt_engine,
+    default_prebuilt_engine_zip,
     extract_prebuilt_trt_engine,
     find_trtexec,
     pack_prebuilt_trt_engines,
@@ -124,8 +124,8 @@ def main():
     ap.add_argument('--check-only', action='store_true')
     ap.add_argument('--pack-zip', action='store_true',
                     help='Dong goi cac file .engine hien co vao models/trt_engines_jp451.zip de dua len Git')
-    ap.add_argument('--zip-path', default=os.path.join('models', DEFAULT_PREBUILT_ENGINE_ZIP),
-                    help='Duong dan file zip prebuilt (mac dinh: models/trt_engines_jp451.zip)')
+    ap.add_argument('--zip-path', default=os.path.join('models', default_prebuilt_engine_zip()),
+                    help='Duong dan file zip prebuilt (mac dinh tu chon: jp46 cho TRT 8.x, jp451 cho TRT 7.x)')
     args = ap.parse_args()
 
     zip_abs = args.zip_path if os.path.isabs(args.zip_path) else os.path.join(ROOT, args.zip_path)
@@ -148,8 +148,9 @@ def main():
         packed, nbytes = pack_prebuilt_trt_engines(eng_list, zip_abs, onnx_map=onnx_map)
         print('[ OK ] Da dong goi %d engine (%s) -> %s (%.2f MB)' % (
             len(packed), ', '.join(packed), args.zip_path, nbytes / (1024.0 * 1024.0)))
-        print('De dua len Git dung chung cho moi xe JetPack 4.5.1:')
-        print('  git add %s && git commit -m "Add prebuilt JetPack 4.5.1 TensorRT engines zip" && git push origin main' % args.zip_path)
+        print('De dua len Git dung chung cho moi xe cung ban JetPack:')
+        print('  git add %s && git commit -m "Add prebuilt TensorRT engines zip (%s)" && git push origin main'
+              % (args.zip_path, os.path.basename(args.zip_path)))
         return 0
 
     env_ok = check_env()

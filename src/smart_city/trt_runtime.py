@@ -26,7 +26,36 @@ import numpy as np
 
 # Khoa GPU chung cho Model 1 (Lane) va Model 2 (SEE) tren 1 GPU cua Jetson Nano
 SHARED_TRT_GPU_LOCK = threading.Lock()
-DEFAULT_PREBUILT_ENGINE_ZIP = 'trt_engines_jp451.zip'
+PREBUILT_ENGINE_ZIP_JP451 = 'trt_engines_jp451.zip'
+PREBUILT_ENGINE_ZIP_JP46 = 'trt_engines_jp46.zip'
+DEFAULT_PREBUILT_ENGINE_ZIP = PREBUILT_ENGINE_ZIP_JP451
+
+
+def get_tensorrt_version():
+    """Tra ve chuoi phien ban TensorRT dang cai (vd '7.1.3.0', '8.2.1.8') hoac ''."""
+    try:
+        import tensorrt as trt
+        return str(getattr(trt, '__version__', '') or '')
+    except Exception:
+        return ''
+
+
+def _trt_major_minor(ver_str):
+    parts = [p for p in str(ver_str or '').strip().split('.') if p]
+    if len(parts) >= 2:
+        return (parts[0], parts[1])
+    if len(parts) == 1:
+        return (parts[0], '')
+    return None
+
+
+def default_prebuilt_engine_zip(trt_version=None):
+    """Chon ten file zip prebuilt theo phien ban TensorRT (TRT 8.x -> jp46, TRT 7.x -> jp451)."""
+    ver = get_tensorrt_version() if trt_version is None else str(trt_version or '')
+    mm = _trt_major_minor(ver)
+    if mm is not None and mm[0] == '8':
+        return PREBUILT_ENGINE_ZIP_JP46
+    return PREBUILT_ENGINE_ZIP_JP451
 
 _TRTEXEC_CANDIDATES = (
     '/usr/src/tensorrt/bin/trtexec',
@@ -66,25 +95,34 @@ def _sha256_file(path):
     return h.hexdigest()
 
 
-def find_prebuilt_engine_archive(engine_path, archive_path=None):
-    """Tim file zip chua TensorRT .engine build san (JetPack 4.5.1)."""
+def find_prebuilt_engine_archive(engine_path, archive_path=None, trt_version=None):
+    """Tim file zip chua TensorRT .engine build san khop ban JetPack (jp46 cho TRT 8.x, jp451 cho TRT 7.x)."""
     cands = []
     if archive_path:
         cands.append(archive_path)
+    ver = get_tensorrt_version() if trt_version is None else str(trt_version or '')
+    preferred = default_prebuilt_engine_zip(ver)
+    zip_names = [preferred]
+    if not ver:
+        for alt in (PREBUILT_ENGINE_ZIP_JP46, PREBUILT_ENGINE_ZIP_JP451):
+            if alt not in zip_names:
+                zip_names.append(alt)
     eng_dir = os.path.dirname(os.path.abspath(engine_path))
-    if eng_dir:
-        cands.append(os.path.join(eng_dir, DEFAULT_PREBUILT_ENGINE_ZIP))
     repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    cands.append(os.path.join(repo_root, 'models', DEFAULT_PREBUILT_ENGINE_ZIP))
+    for zname in zip_names:
+        if eng_dir:
+            cands.append(os.path.join(eng_dir, zname))
+        cands.append(os.path.join(repo_root, 'models', zname))
     for p in cands:
         if p and os.path.isfile(p) and os.path.getsize(p) > 0:
             return p
     return None
 
 
-def extract_prebuilt_trt_engine(engine_path, onnx_path=None, archive_path=None):
-    """Tu dong giai nen file .engine tu `models/trt_engines_jp451.zip` neu khop ONNX."""
-    zpath = find_prebuilt_engine_archive(engine_path, archive_path=archive_path)
+def extract_prebuilt_trt_engine(engine_path, onnx_path=None, archive_path=None, trt_version=None):
+    """Tu dong giai nen file .engine tu zip prebuilt (`jp46` hoac `jp451`) neu khop ONNX & TensorRT."""
+    ver = get_tensorrt_version() if trt_version is None else str(trt_version or '')
+    zpath = find_prebuilt_engine_archive(engine_path, archive_path=archive_path, trt_version=ver)
     if not zpath:
         return False
     target_name = os.path.basename(engine_path)
@@ -107,6 +145,14 @@ def extract_prebuilt_trt_engine(engine_path, onnx_path=None, archive_path=None):
                     except Exception:
                         manifest = None
                     break
+
+            if manifest and ver:
+                z_ver = str(manifest.get('tensorrt_version') or '')
+                if z_ver and _trt_major_minor(z_ver) != _trt_major_minor(ver):
+                    print('[TRT] Bo qua prebuilt %s trong %s vi khac TensorRT (zip=%s != may=%s) -> se build lai.'
+                          % (target_name, os.path.basename(zpath), z_ver, ver))
+                    sys.stdout.flush()
+                    return False
 
             if manifest and onnx_path and os.path.isfile(onnx_path):
                 eng_meta = (manifest.get('engines') or {}).get(target_name) or {}
